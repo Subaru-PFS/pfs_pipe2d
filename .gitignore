@@ -6,3 +6,5 @@ tests/.tests
 python/pfs/pipe2d/version.py
 python/pfs_pipe2d.dist-info
 bin/generateChangelog.py
+bin/pfsManifest.py
+bin/pfsPipe2dChecks.py
