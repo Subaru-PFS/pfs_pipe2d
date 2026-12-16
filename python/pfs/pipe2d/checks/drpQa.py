@@ -1,0 +1,270 @@
+"""Checks using drp_qa's verdicts
+
+drp_qa's pipeline tasks measure numbers (``iqQaMetrics``,
+``dmLineResidualMetrics``, ``reductionStats``, ``fiberProfilesQa*``); its
+``gate`` judges them against its registry of checks. Only drp_qa's FIXED
+checks give verdicts without normal values (which normally come from its
+database); the values of its RELATIVE checks are recorded as metrics for
+regression against our own baseline.
+
+If drp_qa isn't set up (``DRP_QA_DIR`` unset, in which case the integration
+test script skips its qa step) or can't be imported, these checks are
+skipped.
+"""
+
+import os
+import re
+from typing import Any, Iterator
+
+import numpy as np
+
+from .core import Context, Result, Status, register
+
+__all__ = ("importDrpQa", "loadDrpQa", "readQaTable")
+
+QA_STATUS = {"PASS": Status.PASS, "WARN": Status.WARN, "FAIL": Status.FAIL, "UNKNOWN": Status.SKIP}
+"""Mapping of drp_qa verdicts to our statuses"""
+
+REDUCTION_STATS_METRICS = ("reservedXRobustRms", "reservedYRobustRms", "finalChi2", "finalNumLines")
+"""``reductionStats`` metrics recorded for regression"""
+
+
+def importDrpQa() -> Any:
+    """Import the drp_qa modules used here
+
+    Returns
+    -------
+    modules : `types.SimpleNamespace`
+        With attributes ``readers``, ``gate`` and (if available)
+        ``calibProfiles`` and ``registry``.
+
+    Raises
+    ------
+    ImportError
+        If drp_qa is not available.
+    """
+    from types import SimpleNamespace
+
+    from pfs.drp.qa.metrics import gate, readers
+
+    modules = SimpleNamespace(gate=gate, readers=readers, calibProfiles=None, registry=None)
+    try:
+        from pfs.drp.qa.comparison import calibProfiles
+        from pfs.drp.qa.metrics import registry
+
+        modules.calibProfiles = calibProfiles
+        modules.registry = registry
+    except ImportError:
+        pass
+    return modules
+
+
+def loadDrpQa() -> tuple[Any | None, str | None]:
+    """Load drp_qa, if it is available
+
+    drp_qa is optional: it is unavailable if it isn't set up (``DRP_QA_DIR``
+    unset; the integration test script then skips its qa step) or can't be
+    imported.
+
+    Returns
+    -------
+    modules : `types.SimpleNamespace` or `None`
+        drp_qa modules (see `importDrpQa`), or `None` if unavailable.
+    reason : `str` or `None`
+        Message explaining why drp_qa is unavailable, or `None` if available.
+    """
+    if not os.environ.get("DRP_QA_DIR"):
+        return None, "drp_qa not available (DRP_QA_DIR is not set); setup drp_qa to enable these checks"
+    try:
+        return importDrpQa(), None
+    except ImportError as exc:
+        return None, (
+            f"drp_qa not available ({type(exc).__name__}: {exc}); setup drp_qa to enable these checks"
+        )
+
+
+def readQaTable(
+    context: Context, modules: Any, datasetType: str, visits: list[int], collection: str
+) -> Any | None:
+    """Read a drp_qa table for some visits, restricted to our cameras
+
+    Returns `None` if there are no datasets.
+    """
+    try:
+        table = modules.readers.readMetrics(
+            context.butler,
+            visits,
+            datasetType,
+            collections=[collection],
+            instrument=context.instrumentName,
+            log=lambda message: None,
+        )
+    except LookupError:
+        return None
+    if len(table) and "arm" in table and "spectrograph" in table:
+        cameras = table["arm"].astype(str) + table["spectrograph"].astype(int).astype(str)
+        table = table[cameras.isin(context.cameras)].reset_index(drop=True)
+    return table
+
+
+def _sanitize(value: Any) -> str:
+    """Make a value safe for use as a component of a metric name"""
+    return re.sub(r"[^A-Za-z0-9_+-]+", "_", str(value)).strip("_")
+
+
+@register("drpQa", "gate")
+def checkGate(context: Context) -> Iterator[Result]:
+    """Judge the drp_qa image-quality and line-residual metrics
+
+    One result per image (visit and camera), using drp_qa's ``gate``. Images
+    that drp_qa can't judge (``UNKNOWN``) are skipped.
+    """
+    modules, reason = loadDrpQa()
+    if modules is None:
+        yield Result(Status.SKIP, reason)
+        return
+    visits = context.qaVisits()
+    if not visits:
+        yield Result(Status.SKIP, "No visits for drp_qa")
+        return
+    collection = context.collection("qa")
+    if not context.collectionExists(collection):
+        yield Result(Status.FAIL, f"Collection {collection} not found: qa step not run?")
+        return
+    iq = readQaTable(context, modules, "iqQaMetrics", visits, collection)
+    lines = readQaTable(context, modules, "dmLineResidualMetrics", visits, collection)
+    if iq is None or lines is None:
+        missing = [
+            name for name, table in (("iqQaMetrics", iq), ("dmLineResidualMetrics", lines)) if table is None
+        ]
+        yield Result(Status.FAIL, f"No {' or '.join(missing)} in {collection}")
+        if iq is None and lines is None:
+            return
+
+    verdicts = modules.gate.gate(iq=iq, lines=lines, normalValues=None)
+    for row in verdicts.itertuples(index=False):
+        camera = f"{row.arm}{int(row.spectrograph)}"
+        status = QA_STATUS.get(str(row.qaStatus), Status.SKIP)
+        reason = str(row.qaReason) if row.qaReason else ""
+        message = f"{int(row.visit)} {camera} ({row.frameType}): drp_qa {row.qaStatus}"
+        if row.qaDecidedBy:
+            message += f" by {row.qaDecidedBy}"
+        if reason:
+            message += f": {reason}"
+        yield Result(status, message, name=f"{int(row.visit)}.{camera}")
+
+    # Record every measurement as a metric
+    judged = modules.gate.judge(modules.gate.measurements(iq, lines), None)
+    for row in judged.itertuples(index=False):
+        components = [
+            "drpQa",
+            str(int(row.visit)),
+            f"{row.arm}{int(row.spectrograph)}",
+            row.check,
+            row.metric,
+        ]
+        if row.part not in (None, "") and not (isinstance(row.part, float) and np.isnan(row.part)):
+            components.append(_sanitize(row.part))
+        context.addMetric(".".join(components), row.value)
+
+
+@register("drpQa", "reductionStats")
+def checkReductionStats(context: Context) -> Iterator[Result]:
+    """Check that every science image was fully reduced, per drp_qa
+
+    ``reductionStage`` must be 2 (reduceExposure ran) for every science
+    visit and camera.
+    """
+    modules, reason = loadDrpQa()
+    if modules is None:
+        yield Result(Status.SKIP, reason)
+        return
+    visits = context.visits("science")
+    if not visits:
+        yield Result(Status.SKIP, "No science visits in manifest")
+        return
+    collection = context.collection("qa")
+    if not context.collectionExists(collection):
+        yield Result(Status.FAIL, f"Collection {collection} not found: qa step not run?")
+        return
+    table = readQaTable(context, modules, "reductionStats", context.qaVisits() or visits, collection)
+    if table is None:
+        yield Result(Status.FAIL, f"No reductionStats in {collection}")
+        return
+    for visit in visits:
+        for camera in context.stepCameras("science"):
+            select = (table["visit"] == visit) & (table["arm"] == camera[0])
+            select &= table["spectrograph"].astype(int) == int(camera[1:])
+            rows = table[select]
+            stage = rows[rows["metric"] == "reductionStage"]["value"]
+            value = float(stage.iloc[0]) if len(stage) else float("nan")
+            name = f"{visit}.{camera}"
+            if not len(stage):
+                yield Result(Status.FAIL, f"{visit} {camera}: no reductionStage in reductionStats", name=name)
+            elif value != 2:
+                yield Result(
+                    Status.FAIL, f"{visit} {camera}: reductionStage = {value:g} (expected 2)", name=name
+                )
+            else:
+                yield Result(Status.PASS, f"{visit} {camera}: fully reduced", name=name)
+            for metric in REDUCTION_STATS_METRICS:
+                values = rows[rows["metric"] == metric]["value"]
+                if len(values):
+                    context.addMetric(f"drpQa.reductionStats.{visit}.{camera}.{metric}", values.iloc[0])
+
+
+@register("drpQa", "fiberProfiles")
+def checkFiberProfilesQa(context: Context) -> Iterator[Result]:
+    """Check the fiberProfiles calibration with drp_qa's fiberProfilesQa
+
+    Profiles with a wing excess over drp_qa's FAIL limit only ``WARN``: even
+    production calibrations exceed it on several detectors.
+    """
+    modules, reason = loadDrpQa()
+    if modules is None:
+        yield Result(Status.SKIP, reason)
+        return
+    if modules.calibProfiles is None or modules.registry is None:
+        yield Result(Status.SKIP, "drp_qa comparison/registry modules not available")
+        return
+    visits = context.qaVisits() or context.visits("science")
+    if not visits:
+        yield Result(Status.SKIP, "No visits for fiberProfilesQa")
+        return
+    collections = [context.collection("qa/fiberProfiles"), context.collection("qa")]
+    existing = [collection for collection in collections if context.collectionExists(collection)]
+    fibers = metrics = None
+    for collection in existing:
+        metrics = readQaTable(context, modules, "fiberProfilesQaMetrics", visits, collection)
+        fibers = readQaTable(context, modules, "fiberProfilesQaFibers", visits, collection)
+        if metrics is not None and fibers is not None:
+            break
+    if metrics is None or fibers is None:
+        yield Result(Status.SKIP, f"No fiberProfilesQa outputs in {', '.join(collections)}")
+        return
+    limits = modules.registry.PROFILE_LIMITS["wingExcess"]
+    table = modules.calibProfiles.detectorTable(fibers, metrics, limit=limits.warn)
+    table = table.drop_duplicates("detector")
+    measured = fibers
+    if "replaced" in fibers:
+        measured = fibers[~fibers["replaced"].astype(bool)]
+    measuredCameras = measured["arm"].astype(str) + measured["spectrograph"].astype(int).astype(str)
+    for row in table.to_dict("records"):
+        camera = str(row["detector"])
+        for metric in ("nProfiles", "nMissing", "medProfileFwhm", "medWingFrac"):
+            if metric in row:
+                context.addMetric(f"drpQa.fiberProfiles.{camera}.{metric}", row[metric])
+        excess = measured["wingExcess"][measuredCameras == camera].to_numpy(dtype=float)
+        excess = excess[np.isfinite(excess)]
+        if not len(excess):
+            yield Result(Status.SKIP, f"fiberProfiles {camera}: no wing excess measured", name=camera)
+            continue
+        maxExcess = float(np.max(excess))
+        context.addMetric(f"drpQa.fiberProfiles.{camera}.maxWingExcess", maxExcess)
+        numOver = int(np.sum(excess > limits.warn))
+        status = Status.WARN if numOver > 0 else Status.PASS
+        message = (
+            f"fiberProfiles {camera}: max wing excess {maxExcess:.3f}, {numOver} measured profiles over "
+            f"{limits.warn:g} (drp_qa warn {limits.warn:g}, fail {limits.fail:g}; reported as WARN at most)"
+        )
+        yield Result(status, message, name=camera)

@@ -1,0 +1,625 @@
+"""Core of the integration-test checks: results, thresholds, context, registry
+
+A check is a function that takes a `Context` and yields `Result`s. Checks are
+registered with the `register` decorator, which records the tier they belong
+to. `runChecks` runs the registered checks, converting any exception raised by
+a check into a ``FAIL`` result so that one broken check never prevents the
+others from running or the outputs from being written.
+
+The `Context` provides read-only access to the Butler (with dataset queries
+that return nothing rather than raise when a dataset type or collection is
+missing), the manifest, check settings and threshold overrides, and collects
+the metrics that are written to ``metrics.json``.
+"""
+
+import enum
+import fnmatch
+import math
+import re
+import traceback
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import numpy as np
+
+__all__ = (
+    "Status",
+    "Result",
+    "Threshold",
+    "CheckFunction",
+    "Registration",
+    "REGISTRY",
+    "TIERS",
+    "register",
+    "Context",
+    "runChecks",
+    "worstStatus",
+    "cameraOf",
+    "isFinite",
+)
+
+
+class Status(str, enum.Enum):
+    """Status of a check result"""
+
+    PASS = "PASS"
+    WARN = "WARN"
+    FAIL = "FAIL"
+    SKIP = "SKIP"  # Couldn't evaluate (e.g., no baseline, optional package)
+
+
+STATUS_SEVERITY = {Status.PASS: 0, Status.SKIP: 1, Status.WARN: 2, Status.FAIL: 3}
+"""Severity of each status, for determining the worst"""
+
+TIERS = ("completeness", "sanity", "calibQuality", "drpQa", "performance", "regression")
+"""Tiers of checks, in the order in which they are run
+
+Regression must be last, as it compares the metrics from the other tiers.
+"""
+
+
+def worstStatus(statuses: Iterable[Status]) -> Status:
+    """Return the worst status
+
+    ``SKIP`` doesn't make the result worse than ``PASS``: it is only returned
+    if every status is ``SKIP``.
+
+    Parameters
+    ----------
+    statuses : iterable of `Status`
+        Statuses to consider.
+
+    Returns
+    -------
+    worst : `Status`
+        Worst status; ``PASS`` if there are none.
+    """
+    statuses = list(statuses)
+    judged = [status for status in statuses if status != Status.SKIP]
+    if not judged:
+        return Status.SKIP if statuses else Status.PASS
+    return max(judged, key=lambda status: STATUS_SEVERITY[status])
+
+
+def isFinite(value: Any) -> bool:
+    """Return whether a value is a finite number"""
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+@dataclass
+class Result:
+    """Result of a check
+
+    Parameters
+    ----------
+    status : `Status`
+        Outcome.
+    message : `str`
+        Short human-readable explanation.
+    name : `str`, optional
+        Name of the result within the check (e.g., ``"155085.b1"``), for
+        checks that yield several results.
+    details : `dict`, optional
+        Additional JSON-serializable information.
+    """
+
+    status: Status
+    message: str = ""
+    name: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+    tier: str = ""
+    check: str = ""
+    duration: float = 0.0
+
+    @property
+    def id(self) -> str:
+        """Full identifier: ``tier.check[.name]``"""
+        components = [self.tier, self.check] + ([self.name] if self.name else [])
+        return ".".join(components)
+
+    def toDict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation"""
+        return dict(
+            id=self.id,
+            tier=self.tier,
+            check=self.check,
+            name=self.name,
+            status=self.status.value,
+            message=self.message,
+            details=self.details,
+            duration=round(self.duration, 3),
+        )
+
+
+@dataclass(frozen=True)
+class Threshold:
+    """Limits for a measured value
+
+    Parameters
+    ----------
+    warn : `float`
+        Value beyond which the result is ``WARN``.
+    fail : `float`
+        Value beyond which the result is ``FAIL``.
+    higherIsWorse : `bool`
+        Whether higher values are worse (otherwise lower values are worse).
+    unit : `str`
+        Unit, for messages.
+    """
+
+    warn: float
+    fail: float
+    higherIsWorse: bool = True
+    unit: str = ""
+
+    def status(self, value: Any) -> Status:
+        """Return the status for a value; non-finite values ``FAIL``"""
+        if not isFinite(value):
+            return Status.FAIL
+        value = float(value)
+        if self.higherIsWorse:
+            if value > self.fail:
+                return Status.FAIL
+            if value > self.warn:
+                return Status.WARN
+            return Status.PASS
+        if value < self.fail:
+            return Status.FAIL
+        if value < self.warn:
+            return Status.WARN
+        return Status.PASS
+
+    def describe(self, value: Any, label: str, precision: int = 3) -> str:
+        """Return a description of a value with respect to the limits"""
+        unit = f" {self.unit}" if self.unit else ""
+        comparison = ">" if self.higherIsWorse else "<"
+        text = f"{value:.{precision}g}" if isFinite(value) else str(value)
+        return f"{label} = {text}{unit} (warn {comparison} {self.warn:g}, fail {comparison} {self.fail:g})"
+
+    def override(self, values: Mapping[str, Any] | None) -> "Threshold":
+        """Return a copy with ``warn``/``fail`` overridden from a mapping"""
+        if not values:
+            return self
+        return Threshold(
+            warn=float(values.get("warn", self.warn)),
+            fail=float(values.get("fail", self.fail)),
+            higherIsWorse=self.higherIsWorse,
+            unit=self.unit,
+        )
+
+
+CheckFunction = Callable[["Context"], Iterable[Result]]
+"""Signature of a check function"""
+
+
+@dataclass
+class Registration:
+    """A registered check
+
+    Parameters
+    ----------
+    tier : `str`
+        Tier to which the check belongs.
+    name : `str`
+        Name of the check.
+    function : callable
+        Check function.
+    needsButler : `bool`
+        Whether the check needs a Butler.
+    """
+
+    tier: str
+    name: str
+    function: CheckFunction
+    needsButler: bool = True
+
+    @property
+    def id(self) -> str:
+        return f"{self.tier}.{self.name}"
+
+
+REGISTRY: list[Registration] = []
+"""Registered checks, in order of registration"""
+
+
+def register(tier: str, name: str, needsButler: bool = True) -> Callable[[CheckFunction], CheckFunction]:
+    """Decorator to register a check function
+
+    Parameters
+    ----------
+    tier : `str`
+        Tier to which the check belongs; must be one of `TIERS`.
+    name : `str`
+        Name of the check; must be unique within the tier.
+    needsButler : `bool`, optional
+        Whether the check needs a Butler; if the Butler can't be constructed,
+        such checks are reported as ``FAIL`` without being run.
+    """
+    if tier not in TIERS:
+        raise ValueError(f"Unknown tier {tier!r}; expected one of {TIERS}")
+
+    def decorator(function: CheckFunction) -> CheckFunction:
+        registration = Registration(tier, name, function, needsButler)
+        if any(other.id == registration.id for other in REGISTRY):
+            raise RuntimeError(f"Check {registration.id} is registered twice")
+        REGISTRY.append(registration)
+        return function
+
+    return decorator
+
+
+def cameraOf(dataId: Mapping[str, Any]) -> str:
+    """Return the camera name (e.g., ``b1``) for a data ID"""
+    return f"{dataId['arm']}{dataId['spectrograph']}"
+
+
+def _missingExceptions() -> tuple[type[BaseException], ...]:
+    """Return the exception types raised by the Butler for missing things"""
+    try:
+        from lsst.daf.butler import MissingCollectionError, MissingDatasetTypeError
+    except ImportError:  # pragma: no cover: always available in the stack
+        return (LookupError,)
+    return (MissingCollectionError, MissingDatasetTypeError)
+
+
+TIMESTAMP_REGEX = re.compile(r"^\d{8}T\d{6}Z$")
+"""Regular expression for the timestamp component of a pipetask output RUN"""
+
+
+class Context:
+    """Information and services for checks
+
+    Parameters
+    ----------
+    manifest : `pfs.pipe2d.manifest.Manifest`
+        Manifest of the test data.
+    butler : `lsst.daf.butler.Butler` or `None`
+        Butler for the repository (read-only), or `None` if unavailable.
+    rerun : `str`
+        Rerun name: the prefix of the output collections.
+    calib : `str`, optional
+        Calibration collection.
+    timings : `str`, optional
+        Path of the ``timings.tsv`` file written by the integration test.
+    baseline : `str`, optional
+        Path of the regression baseline file.
+    cacheSize : `int`, optional
+        Number of datasets to keep in the read cache.
+    log : callable, optional
+        Function for log messages.
+    """
+
+    def __init__(
+        self,
+        manifest: Any,
+        butler: Any,
+        rerun: str,
+        calib: str = "PFS/calib",
+        timings: str | None = None,
+        baseline: str | None = None,
+        cacheSize: int = 3,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.manifest = manifest
+        self.butler = butler
+        self.rerun = rerun
+        self.calib = calib
+        self.timings = timings
+        self.baseline = baseline
+        self.metrics: dict[str, float] = {}
+        self.log = log if log is not None else (lambda message: None)
+        self._cache: OrderedDict[Any, Any] = OrderedDict()
+        self._cacheSize = cacheSize
+
+    # Manifest-derived information
+
+    @property
+    def instrumentName(self) -> str:
+        """Short instrument name (e.g., ``PFS``)"""
+        return self.manifest.instrumentName
+
+    @property
+    def cameras(self) -> list[str]:
+        """Cameras being processed"""
+        return list(self.manifest.cameras)
+
+    @property
+    def arms(self) -> list[str]:
+        """Arms being processed"""
+        return sorted(set(camera[0] for camera in self.cameras))
+
+    @property
+    def spectrographs(self) -> list[int]:
+        """Spectrographs being processed"""
+        return sorted(set(int(camera[1:]) for camera in self.cameras))
+
+    @property
+    def settings(self) -> Mapping[str, Any]:
+        """The ``checks`` section of the manifest"""
+        return self.manifest.checks or {}
+
+    def setting(self, key: str, default: Any = None) -> Any:
+        """Return a value from the ``checks`` section of the manifest"""
+        return self.settings.get(key, default)
+
+    def threshold(self, name: str, default: Threshold) -> Threshold:
+        """Return a threshold, with any override from the manifest
+
+        Overrides are in ``checks.thresholds.<name>``, with keys ``warn``
+        and/or ``fail``.
+        """
+        overrides = self.settings.get("thresholds") or {}
+        return default.override(overrides.get(name))
+
+    def hasStep(self, step: str) -> bool:
+        """Return whether the manifest includes a step"""
+        return step in self.manifest.steps
+
+    def visits(self, step: str) -> list[int]:
+        """Return the visits for a step, or an empty list if it's absent"""
+        return self.manifest.visits(step) if self.hasStep(step) else []
+
+    def stepCameras(self, step: str) -> list[str]:
+        """Return the cameras for a step (default: all cameras)"""
+        return self.manifest.stepCameras(step) if self.hasStep(step) else self.cameras
+
+    def observingVisits(self) -> list[int]:
+        """Visits processed by the ``observing`` step
+
+        As in ``pfs_integration_test.sh``: the visits of the ``observing``
+        step in the manifest if present, otherwise those of the ``fiberNorms``
+        step (the quartz) plus the first ``science`` visit.
+        """
+        if self.hasStep("observing"):
+            return self.visits("observing")
+        science = self.visits("science")
+        return sorted(set(self.visits("fiberNorms")) | set(science[:1]))
+
+    def qaVisits(self) -> list[int]:
+        """Visits processed by drp_qa
+
+        As in ``pfs_integration_test.sh``: the visits of the ``qa`` step in
+        the manifest if present, otherwise the ``science`` and ``fiberNorms``
+        visits, plus the ``observing`` step's visits if the manifest has that
+        step and they don't overlap with the others.
+        """
+        if self.hasStep("qa"):
+            return self.visits("qa")
+        visits = set(self.visits("science")) | set(self.visits("fiberNorms"))
+        if self.hasStep("observing"):
+            observing = set(self.visits("observing"))
+            if not observing & visits:
+                visits |= observing
+        return sorted(visits)
+
+    def collection(self, step: str) -> str:
+        """Return the output collection for a step"""
+        return f"{self.rerun}/{step}"
+
+    @property
+    def rawCollection(self) -> str:
+        """Collection with raw data"""
+        return f"{self.instrumentName}/raw/sps"
+
+    @property
+    def pfsConfigCollection(self) -> str:
+        """Collection with pfsConfig files"""
+        return f"{self.instrumentName}/raw/pfsConfig"
+
+    # Metrics
+
+    def addMetric(self, name: str, value: Any) -> None:
+        """Record a metric for ``metrics.json`` (and regression)
+
+        Non-finite values are not recorded (they can't be compared), but the
+        check reporting them should report a problem.
+        """
+        if isFinite(value):
+            self.metrics[name] = float(value)
+
+    # Butler access
+
+    def _requireButler(self) -> Any:
+        if self.butler is None:
+            raise RuntimeError("No Butler available")
+        return self.butler
+
+    def collectionExists(self, name: str) -> bool:
+        """Return whether a collection exists"""
+        butler = self._requireButler()
+        try:
+            return bool(butler.collections.query(name))
+        except _missingExceptions():
+            return False
+
+    def query(
+        self,
+        datasetType: str,
+        collections: str | Sequence[str],
+        findFirst: bool = True,
+        runPrefix: str | None = None,
+        **constraints: Any,
+    ) -> list[Any]:
+        """Query for datasets
+
+        Missing dataset types or collections give an empty list rather than
+        an exception.
+
+        Parameters
+        ----------
+        datasetType : `str`
+            Dataset type name.
+        collections : `str` or sequence of `str`
+            Collections to search.
+        findFirst : `bool`, optional
+            Return only the first dataset found for each data ID? This must
+            be `False` for a calibration collection.
+        runPrefix : `str`, optional
+            Only return datasets whose RUN starts with this prefix (e.g., to
+            exclude inputs of a chained output collection).
+        **constraints
+            Data ID constraints; values may be scalars or sequences. The
+            instrument constraint is added automatically.
+
+        Returns
+        -------
+        refs : `list` of `lsst.daf.butler.DatasetRef`
+            Dataset references.
+        """
+        butler = self._requireButler()
+        terms = ["instrument = instrumentName"]
+        bind: dict[str, Any] = {"instrumentName": self.instrumentName}
+        for key, value in constraints.items():
+            values = (
+                tuple(value) if isinstance(value, (list, tuple, set, frozenset, np.ndarray)) else (value,)
+            )
+            values = tuple(int(vv) if isinstance(vv, np.integer) else vv for vv in values)
+            terms.append(f"{key} IN ({key}Values)")
+            bind[f"{key}Values"] = values
+        try:
+            refs = butler.query_datasets(
+                datasetType,
+                collections=collections,
+                find_first=findFirst,
+                where=" AND ".join(terms),
+                bind=bind,
+                limit=None,
+                explain=False,
+            )
+        except _missingExceptions():
+            return []
+        if runPrefix is not None:
+            refs = [ref for ref in refs if ref.run == runPrefix or ref.run.startswith(runPrefix + "/")]
+        return list(refs)
+
+    def queryStep(self, datasetType: str, step: str, **constraints: Any) -> list[Any]:
+        """Query for datasets written by a step
+
+        Only datasets written into the step's own RUNs are returned, not
+        those from its input collections.
+        """
+        collection = self.collection(step)
+        return self.query(datasetType, collection, runPrefix=collection, **constraints)
+
+    def get(self, ref: Any) -> Any:
+        """Read a dataset, with caching
+
+        Parameters
+        ----------
+        ref : `lsst.daf.butler.DatasetRef`
+            Reference to the dataset.
+
+        Returns
+        -------
+        dataset : `object`
+            The dataset.
+        """
+        key = getattr(ref, "id", None) or id(ref)
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        value = self._requireButler().get(ref)
+        self._cache[key] = value
+        while len(self._cache) > self._cacheSize:
+            self._cache.popitem(last=False)
+        return value
+
+    def getOne(self, datasetType: str, collections: str | Sequence[str], **dataId: Any) -> Any:
+        """Read the single dataset matching a data ID
+
+        Raises
+        ------
+        LookupError
+            If no dataset matches.
+        """
+        refs = self.query(datasetType, collections, **dataId)
+        if not refs:
+            raise LookupError(f"No {datasetType} found for {dataId} in {collections}")
+        if len(refs) > 1:
+            raise LookupError(f"Multiple {datasetType} found for {dataId} in {collections}: {len(refs)}")
+        return self.get(refs[0])
+
+    def pfsConfig(self, visit: int) -> Any:
+        """Read the pfsConfig for a visit"""
+        return self.getOne("pfsConfig", self.pfsConfigCollection, visit=visit)
+
+    def clearCache(self) -> None:
+        """Release cached datasets"""
+        self._cache.clear()
+
+
+def _summarizeException(exc: BaseException) -> tuple[str, str]:
+    """Return a one-line summary and a short traceback for an exception"""
+    summary = f"{type(exc).__name__}: {exc}".splitlines()[0] if str(exc) else type(exc).__name__
+    lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    text = "".join(lines)
+    if len(text) > 4000:
+        text = "...\n" + text[-4000:]
+    return summary, text
+
+
+def runChecks(
+    context: Context,
+    tiers: Sequence[str] | None = None,
+    pattern: str | None = None,
+    registry: Sequence[Registration] | None = None,
+) -> list[Result]:
+    """Run checks
+
+    Parameters
+    ----------
+    context : `Context`
+        Context for the checks.
+    tiers : sequence of `str`, optional
+        Tiers to run (default: all).
+    pattern : `str`, optional
+        Glob for the check identifiers (``tier.name``) to run.
+    registry : sequence of `Registration`, optional
+        Checks to consider (default: all registered checks).
+
+    Returns
+    -------
+    results : `list` of `Result`
+        Results of the checks.
+    """
+    import time
+
+    registry = REGISTRY if registry is None else registry
+    tiers = TIERS if tiers is None else tiers
+    selected = [reg for reg in registry if reg.tier in tiers]
+    if pattern:
+        selected = [reg for reg in selected if fnmatch.fnmatch(reg.id, pattern)]
+    selected.sort(key=lambda reg: TIERS.index(reg.tier))
+
+    results: list[Result] = []
+    for registration in selected:
+        start = time.monotonic()
+        produced: list[Result] = []
+        context.log(f"Running {registration.id}")
+        if registration.needsButler and context.butler is None:
+            produced.append(Result(Status.FAIL, "No Butler available; see setup failure"))
+        else:
+            try:
+                for result in registration.function(context) or []:
+                    produced.append(result)
+            except Exception as exc:
+                summary, text = _summarizeException(exc)
+                produced.append(
+                    Result(
+                        Status.FAIL, f"Check raised {summary}", name="exception", details=dict(traceback=text)
+                    )
+                )
+                context.log(f"{registration.id} raised {summary}")
+        if not produced:
+            produced.append(Result(Status.SKIP, "Check produced no results"))
+        duration = time.monotonic() - start
+        for result in produced:
+            result.tier = registration.tier
+            result.check = registration.name
+            result.duration = duration / len(produced)
+        results.extend(produced)
+    return results
