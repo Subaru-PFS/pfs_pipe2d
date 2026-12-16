@@ -31,12 +31,16 @@ n 0.078 nm/pix at 1100 nm. For reporting only.
 
 THRESHOLDS = {
     "detectorMapRmsX": Threshold(warn=0.1, fail=0.3, unit="pix"),
-    "detectorMapRmsY": Threshold(warn=0.05, fail=0.15, unit="pix"),
+    "detectorMapRmsY": Threshold(warn=0.12, fail=0.15, unit="pix"),
+    "detectorMapSoftenX": Threshold(warn=0.05, fail=0.15, unit="pix"),
+    "detectorMapSoftenY": Threshold(warn=0.05, fail=0.15, unit="pix"),
     "detectorMapReducedChi2": Threshold(warn=3.0, fail=20.0),
     "detectorMapNumLines": Threshold(warn=5000, fail=1000, higherIsWorse=False),
     "detectorMapFiberFraction": Threshold(warn=0.95, fail=0.90, higherIsWorse=False),
     "adjustRmsX": Threshold(warn=0.1, fail=0.3, unit="pix"),
     "adjustRmsY": Threshold(warn=0.1, fail=0.3, unit="pix"),
+    "adjustSoftenX": Threshold(warn=0.05, fail=0.15, unit="pix"),
+    "adjustSoftenY": Threshold(warn=0.05, fail=0.15, unit="pix"),
     "fiberProfilesFraction": Threshold(warn=0.99, fail=0.95, higherIsWorse=False),
     "fiberNormsFiniteFraction": Threshold(warn=0.99, fail=0.95, higherIsWorse=False),
 }
@@ -96,17 +100,29 @@ def getMetadataValue(metadata: Any, section: str, key: str) -> float:
 def _rmsResults(
     context: Context, prefix: str, label: str, metadata: Any, section: str, camera: str, thresholdPrefix: str
 ) -> Iterator[Result]:
-    """Yield results for the reserved robust RMS of a detectorMap fit"""
-    for axis in ("X", "Y"):
-        value = getMetadataValue(metadata, section, f"reserved{axis}RobustRms")
-        if not isFinite(value):
-            value = getMetadataValue(metadata, section, f"fit{axis}RobustRms")
-        context.addMetric(f"{prefix}.reserved{axis}RobustRms", value)
-        threshold = context.threshold(f"{thresholdPrefix}{axis}", THRESHOLDS[f"{thresholdPrefix}{axis}"])
-        message = threshold.describe(value, f"{label} reserved {axis.lower()} robust RMS")
-        if axis == "Y" and isFinite(value):
-            message += f"; approx {value * KMS_PER_PIX.get(camera[0], float('nan')):.2g} km/s"
-        yield Result(threshold.status(value), message, name=f"{camera}.rms{axis}")
+    """Yield results for the reserved robust RMS and softening of a fit
+
+    The softening is the systematic error that must be added in quadrature to
+    the measurement errors of the reserved lines to bring their chi^2/dof to
+    unity. Unlike the RMS, it isn't inflated by measurement noise, so it
+    characterizes systematic problems with the model.
+
+    ``thresholdPrefix`` is ``detectorMap`` or ``adjust``.
+    """
+    kmsPerPix = KMS_PER_PIX.get(camera[0], float("nan"))
+    for quantity, description in (("RobustRms", "robust RMS"), ("Soften", "softening")):
+        thresholdName = "Rms" if quantity == "RobustRms" else "Soften"
+        for axis in ("X", "Y"):
+            value = getMetadataValue(metadata, section, f"reserved{axis}{quantity}")
+            if not isFinite(value):
+                value = getMetadataValue(metadata, section, f"fit{axis}{quantity}")
+            context.addMetric(f"{prefix}.reserved{axis}{quantity}", value)
+            key = f"{thresholdPrefix}{thresholdName}{axis}"
+            threshold = context.threshold(key, THRESHOLDS[key])
+            message = threshold.describe(value, f"{label} reserved {axis.lower()} {description}")
+            if axis == "Y" and isFinite(value):
+                message += f"; approx {value * kmsPerPix:.2g} km/s"
+            yield Result(threshold.status(value), message, name=f"{camera}.{thresholdName.lower()}{axis}")
 
 
 @register("calibQuality", "detectorMap")
@@ -125,7 +141,7 @@ def checkDetectorMap(context: Context) -> Iterator[Result]:
         prefix = f"calibQuality.detectorMap.{camera}"
         section = FIT_DETECTORMAP_SECTION
         yield from _rmsResults(
-            context, prefix, f"detectorMap {camera}", metadata, section, camera, "detectorMapRms"
+            context, prefix, f"detectorMap {camera}", metadata, section, camera, "detectorMap"
         )
 
         chi2 = getMetadataValue(metadata, section, "finalChi2")
@@ -215,7 +231,7 @@ def checkAdjustment(context: Context) -> Iterator[Result]:
             metadata,
             ADJUST_DETECTORMAP_SECTION,
             camera,
-            "adjustRms",
+            "adjust",
         ):
             result.name = f"{visit}.{result.name}"
             yield result

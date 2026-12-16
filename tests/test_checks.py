@@ -280,11 +280,13 @@ def quantum(start=0.0, end=10.0, rss=1.0e9):
     )
 
 
-def fitMetadata(rmsX=0.02, rmsY=0.01, chi2=1000.0, dof=900.0, numLines=20000):
+def fitMetadata(rmsX=0.02, rmsY=0.01, chi2=1000.0, dof=900.0, numLines=20000, softenX=0.01, softenY=0.005):
     return {
         "fitDetectorMap:fitDetectorMap": dict(
             reservedXRobustRms=rmsX,
             reservedYRobustRms=rmsY,
+            reservedXSoften=softenX,
+            reservedYSoften=softenY,
             finalChi2=chi2,
             finalDof=dof,
             fitNumLines=numLines,
@@ -375,7 +377,10 @@ class World:
                 adjust = {
                     "reduceExposure": {"detectorMapAdjustment": "applied"},
                     "reduceExposure:adjustDetectorMap": dict(
-                        reservedXRobustRms=0.03, reservedYRobustRms=0.02
+                        reservedXRobustRms=0.03,
+                        reservedYRobustRms=0.02,
+                        reservedXSoften=0.01,
+                        reservedYSoften=0.01,
                     ),
                     "quantum": quantum(),
                 }
@@ -615,7 +620,9 @@ def testSanity(manifest, world):
 
 def testCalibQuality(manifest, world):
     """detectorMap fit quality is judged against thresholds"""
-    world.replace(fitMetadata(rmsX=0.2, rmsY=float("nan")), "fitDetectorMap_metadata", arm="r")
+    world.replace(
+        fitMetadata(rmsX=0.2, rmsY=float("nan"), softenY=0.2), "fitDetectorMap_metadata", arm="r"
+    )
     adjust = copy.deepcopy(world.get("reduceExposure_metadata", visit=21, arm="b"))
     adjust["reduceExposure"]["detectorMapAdjustment"] = "failed"
     world.replace(adjust, "reduceExposure_metadata", visit=21, arm="b")
@@ -625,6 +632,9 @@ def testCalibQuality(manifest, world):
     assert statusOf(results, "calibQuality.detectorMap.r1.rmsY") == Status.FAIL  # NaN
     assert statusOf(results, "calibQuality.detectorMap.b1.rmsX") == Status.PASS
     assert "km/s" in resultsById(results)["calibQuality.detectorMap.b1.rmsY"].message
+    assert statusOf(results, "calibQuality.detectorMap.r1.softenY") == Status.FAIL
+    assert statusOf(results, "calibQuality.detectorMap.b1.softenX") == Status.PASS
+    assert "km/s" in resultsById(results)["calibQuality.detectorMap.b1.softenY"].message
     assert statusOf(results, "calibQuality.detectorMap.b1.fibers") == Status.FAIL
     assert statusOf(results, "calibQuality.detectorMapAdjustment.21.b1") == Status.WARN
     assert statusOf(results, "calibQuality.detectorMapAdjustment.20.b1.rmsX") == Status.PASS
@@ -954,3 +964,4 @@ def testManifestEmptyBaseline(manifest, world, tmp_path):
     results = runChecks(makeContext(manifest, world.butler, baseline=str(path)), tiers=["regression"])
     assert [result.status for result in results] == [Status.SKIP]
     assert "calibration mode" in results[0].message
+
