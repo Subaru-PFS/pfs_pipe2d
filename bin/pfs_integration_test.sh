@@ -1,43 +1,99 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 #
-# Exercise the PFS 2D pipeline code.
+# Exercise the PFS 2D pipeline code on real (Subaru) data.
 #
-# We run through the an example reduction to make sure everything's working.
+# We run the whole 2D DRP (bias -> ... -> pfsCoadd) on a small subset of real
+# data described by a manifest (drp_stella_data/manifest.yaml), run drp_qa on
+# the products, and then run pass/fail checks (pfsPipe2dChecks.py).
 #
-if [ $(uname -s) = Darwin ]; then
-    if [ -z $DYLD_LIBRARY_PATH ]; then
-        export DYLD_LIBRARY_PATH=$LSST_LIBRARY_PATH
+# Everything about the data (visits, cameras, config overrides, certification
+# validity window, raw paths) comes from the manifest, via pfsManifest.py.
+#
+# The work is divided into steps, which can be run individually (-s) so that a
+# failed run can be resumed. Each step records its wall time in
+# $PREFIX/timings.tsv and writes its log to $PREFIX/logs/<step>.log.
+#
+# Rerunning a step: before a step runs, its output collections ($RERUN/<step>
+# and their RUN children) are removed from this test's own datastore. Removing
+# a RUN collection deletes its datasets, and the registry cascades that
+# deletion to their associations in CALIBRATION collections, so the step's
+# previously-certified calibs disappear from $CALIB along with the runs. That
+# means re-certifying with the same validity window doesn't conflict, and we
+# don't need to decertify explicitly (which would risk truncating the validity
+# of other calibs, e.g., curated ones). If certification nevertheless finds a
+# conflict (e.g., something certified by hand from a collection outside
+# $RERUN/), we fail with instructions to decertify. Note that rerunning a step
+# does not rerun the steps that depend on it: that's up to the user.
+#
+
+set -eo pipefail  # Not -u: the eups setup functions reference unset variables
+
+if [[ "$(uname -s)" == Darwin ]]; then
+    # System binaries (including /usr/bin/env and /bin/bash) strip DYLD_* on macOS
+    if [[ -z "${DYLD_LIBRARY_PATH:-}" ]]; then
+        export DYLD_LIBRARY_PATH="${LSST_LIBRARY_PATH:-}"
     fi
 fi
 
+ALL_STEPS="repo ingest flat bias dark bootstrap detectorMap fiberProfiles measureFiberProfiles fiberNorms observing"
+ALL_STEPS+=" science qa export checks"
+# Steps whose failure doesn't stop the run (but makes the final status nonzero)
+NONFATAL_STEPS="measureFiberProfiles qa export"
+SKIP_STATUS=99  # Exit status a step uses to report that it was skipped
+
 usage() {
-    echo "Exercise the PFS 2D pipeline code" 1>&2
-    echo "" 1>&2
-    echo "Usage: $0 [-b <BRANCH>] [-r <RERUN>] [-d DIRNAME] [-c CORES] <PREFIX>" 1>&2
-    echo "" 1>&2
-    echo "    -b <BRANCH> : branch of drp_stella_data to use" 1>&2
-    echo "    -r <RERUN> : rerun name to use (default: 'integration')" 1>&2
-    echo "    -d <DIRNAME> : directory name to give data repo (default: 'INTEGRATION')" 1>&2
-    echo "    -c <CORES> : number of cores to use (default: 1)" 1>&2
-    echo "    -G : don't clone or update from git" 1>&2
-    echo "    <PREFIX> : directory under which to operate" 1>&2
-    echo "" 1>&2
+    cat >&2 <<EOF
+Exercise the PFS 2D pipeline code on real data
+
+Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
+          [-s STEPS] [-T] PREFIX
+
+    -b BRANCH   : branch of drp_stella_data to use (default: master)
+    -r RERUN    : rerun name to use (default: 'integration')
+    -d DIRNAME  : directory name to give data repo (default: 'INTEGRATION')
+    -j CORES    : number of cores to use (default: 1)
+    -c CORES    : deprecated alias for -j
+    -G          : don't clone or update drp_stella_data from git;
+                  use the package set up as \$DRP_STELLA_DATA_DIR
+    -m MANIFEST : manifest describing the data
+                  (default: \$DRP_STELLA_DATA_DIR/manifest.yaml)
+    -s STEPS    : comma-separated list of steps to run (default: all);
+                  steps are always run in the standard order:
+                  ${ALL_STEPS// /,}
+                  (a failure of ${NONFATAL_STEPS// /, } doesn't stop the run,
+                  but makes the exit status nonzero)
+    -T          : don't run the checks
+    PREFIX      : directory under which to operate
+EOF
     exit 1
 }
 
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+warn() {
+    echo "WARNING: $*" >&2
+}
+
 # Parse command-line arguments
-BRANCH=  # Branch to build
+BRANCH=  # Branch of drp_stella_data to use
 RERUN="integration"  # Rerun name to use
 TARGET="INTEGRATION"  # Directory name to give data repo
 CORES=1  # Number of cores to use
-USE_GIT=true # checkout/update from git
-while getopts ":b:c:d:Gr:" opt; do
+USE_GIT=true  # Clone/update drp_stella_data from git?
+MANIFEST=  # Manifest file
+STEPS=  # Steps to run (comma-separated)
+DO_CHECKS=true  # Run the checks?
+while getopts ":b:c:d:Ghj:m:r:s:T" opt; do
     case "${opt}" in
         b)
             BRANCH=${OPTARG}
             ;;
         c)
+            warn "-c is deprecated; use -j"
             CORES=${OPTARG}
             ;;
         d)
@@ -46,10 +102,22 @@ while getopts ":b:c:d:Gr:" opt; do
         G)
             USE_GIT=false
             ;;
+        j)
+            CORES=${OPTARG}
+            ;;
+        m)
+            MANIFEST=${OPTARG}
+            ;;
         r)
             RERUN=${OPTARG}
             ;;
-        *)
+        s)
+            STEPS=${OPTARG}
+            ;;
+        T)
+            DO_CHECKS=false
+            ;;
+        h | *)
             usage
             ;;
     esac
@@ -57,98 +125,763 @@ done
 shift $((OPTIND-1))
 
 PREFIX=$1  # Directory to work in
-if [ -z "$PREFIX" ] || [ -n "$2" ]; then
+if [[ -z "$PREFIX" || $# -ne 1 ]]; then
     usage
 fi
 
-eups list -s fluxmodeldata || ( echo "fluxmodeldata package is not setup" && exit 1 )
+[[ "$CORES" =~ ^[1-9][0-9]*$ ]] || die "Number of cores must be a positive integer: '$CORES'"
+[[ -n "$TARGET" && "$TARGET" != */ && "$TARGET" != *..* ]] || die "Bad repo directory name: '$TARGET'"
+# RERUN is used in collection names and globs: keep it simple
+[[ "$RERUN" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$ ]] ||
+    die "Bad rerun name: '$RERUN'"
 
-set -evx
-
-mkdir -p $PREFIX
-cd $PREFIX
-TARGET="$(pwd)/$TARGET"
-
-if $USE_GIT; then
-    # Setting lfs.batch=true enables passwordless downloads with git-lfs.
-    if [ -e drp_stella_data ]; then
-        pushd drp_stella_data
-        git fetch --all --force --prune --tags
-        if [ -n $BRANCH ]; then
-            git -c lfs.batch=true checkout $BRANCH || echo "Can't checkout $BRANCH"
-        fi
-        popd
-    else
-        if [ -n $BRANCH ]; then
-            ( git -c lfs.batch=true clone --branch=$BRANCH --single-branch https://github.com/Subaru-PFS/drp_stella_data || git -c lfs.batch=true clone --branch=master --single-branch https://github.com/Subaru-PFS/drp_stella_data )
-        else
-            git -c lfs.batch=true clone --branch=master --single-branch https://github.com/Subaru-PFS/drp_stella_data
-        fi
-    fi
-
-    setup -jr drp_stella_data
+# Select steps
+if [[ -z "$STEPS" ]]; then
+    SELECTED=" $ALL_STEPS "
 else
-    if [ -n $BRANCH ]; then
-    echo "Ignoring branch $BRANCH as you chose -G" >&2
-    fi
+    SELECTED=" "
+    for name in ${STEPS//,/ }; do
+        [[ " $ALL_STEPS " == *" $name "* ]] || die "Unknown step '$name'; known steps: ${ALL_STEPS// /,}"
+        SELECTED+="$name "
+    done
 fi
+if ! $DO_CHECKS && [[ "$SELECTED" == *" checks "* ]]; then
+    echo "Not running checks, as requested by -T"
+    SELECTED=${SELECTED/ checks / }
+fi
+isSelected() {
+    [[ "$SELECTED" == *" $1 "* ]]
+}
+
+if ! eups list -s fluxmodeldata >/dev/null 2>&1; then
+    die "fluxmodeldata package is not setup"
+fi
+if ! type setup >/dev/null 2>&1 && [[ -n "${EUPS_DIR:-}" ]]; then
+    # The eups shell functions aren't always exported
+    # shellcheck disable=SC1091
+    source "$EUPS_DIR/bin/setups.sh"
+fi
+# Check for the commands we need up front, rather than hours into the run
+requiredCommands() {
+    local name
+    echo butler pipetask pfsManifest.py
+    for name in $ALL_STEPS; do
+        isSelected "$name" || continue
+        case $name in
+            repo) echo makePfsTestRepo.py ;;
+            ingest) echo ingestPfsConfig.py ;;
+            flat) echo makeFakeFlat.py ;;
+            detectorMap) echo certifyDetectorMaps.py ;;
+            fiberProfiles) echo defineFiberProfilesInputs.py ;;
+            science) echo defineCombination.py ;;
+            export) echo exportPfsProducts.py ;;
+            checks) echo pfsPipe2dChecks.py ;;
+        esac
+    done
+}
+for command in $(requiredCommands); do
+    command -v "$command" >/dev/null ||
+        die "Can't find $command: are the stack, drp_stella, obs_pfs and pfs_pipe2d set up (and built)?"
+done
+
+mkdir -p "$PREFIX"
+cd "$PREFIX"
+PREFIX=$(pwd)
+if [[ "$TARGET" == /* ]]; then
+    DATASTORE=$TARGET
+else
+    DATASTORE="$PREFIX/$TARGET"
+fi
+EXPORT="${DATASTORE}_export"
+LOGDIR="$PREFIX/logs"
+TIMINGS="$PREFIX/timings.tsv"
+
+# Get the data
+if $USE_GIT; then
+    BRANCH_OR_MASTER=${BRANCH:-master}
+    # Setting lfs.batch=true enables passwordless downloads with git-lfs.
+    if [[ -d drp_stella_data/.git ]]; then
+        echo "Updating drp_stella_data to $BRANCH_OR_MASTER ..."
+        if git -C drp_stella_data fetch --force --prune --tags origin "$BRANCH_OR_MASTER"; then
+            git -C drp_stella_data -c lfs.batch=true checkout -B "$BRANCH_OR_MASTER" FETCH_HEAD
+        elif [[ "$BRANCH_OR_MASTER" != master ]]; then
+            warn "Can't fetch branch $BRANCH_OR_MASTER of drp_stella_data; using master"
+            git -C drp_stella_data fetch --force --prune --tags origin master
+            git -C drp_stella_data -c lfs.batch=true checkout -B master FETCH_HEAD
+        else
+            die "Can't update drp_stella_data"
+        fi
+    else
+        echo "Cloning drp_stella_data ($BRANCH_OR_MASTER) ..."
+        URL=https://github.com/Subaru-PFS/drp_stella_data
+        if ! git -c lfs.batch=true clone --branch="$BRANCH_OR_MASTER" --single-branch "$URL"; then
+            [[ "$BRANCH_OR_MASTER" != master ]] || die "Can't clone drp_stella_data"
+            warn "Can't clone branch $BRANCH_OR_MASTER of drp_stella_data; using master"
+            rm -rf "$PREFIX/drp_stella_data"
+            git -c lfs.batch=true clone --branch=master --single-branch "$URL"
+        fi
+    fi
+    git -C drp_stella_data log -1 --format='drp_stella_data: %H %d %s'
+    setup -jr "$PREFIX/drp_stella_data"
+else
+    if [[ -n "$BRANCH" ]]; then
+        warn "Ignoring branch $BRANCH as you chose -G"
+    fi
+    [[ -n "${DRP_STELLA_DATA_DIR:-}" ]] || die "DRP_STELLA_DATA_DIR is not set (required with -G)"
+fi
+[[ -n "${DRP_STELLA_DATA_DIR:-}" ]] || die "DRP_STELLA_DATA_DIR is not set after setting up drp_stella_data"
 
 export OMP_NUM_THREADS=1
-drp_stella_data=${DRP_STELLA_DATA_DIR:-drp_stella_data}
 
-DATASTORE=${TARGET}
-rm -rf $DATASTORE
+MANIFEST=${MANIFEST:-$DRP_STELLA_DATA_DIR/manifest.yaml}
+[[ -f "$MANIFEST" ]] || die "Manifest $MANIFEST does not exist"
+MANIFEST=$(cd "$(dirname "$MANIFEST")" && pwd)/$(basename "$MANIFEST")
 
-# Preparation
-checkPfsRawHeaders.py --fix $drp_stella_data/raw/PFFA*.fits
-checkPfsConfigHeaders.py --fix $drp_stella_data/raw/pfsConfig-*.fits
+manifest() {
+    pfsManifest.py "$MANIFEST" "$@"
+}
 
-# Setup
-butler create $DATASTORE --seed-config $OBS_PFS_DIR/gen3/butler.yaml --dimension-config $OBS_PFS_DIR/gen3/dimensions.yaml --override
-butler register-instrument $DATASTORE lsst.obs.pfs.PfsSimulator
-butler ingest-raws $DATASTORE $drp_stella_data/raw/PFFA*.fits --ingest-task lsst.obs.pfs.gen3.PfsRawIngestTask --transfer link --fail-fast
-ingestPfsConfig.py $DATASTORE lsst.obs.pfs.PfsSimulator PFS-F/raw/pfsConfig simulator $drp_stella_data/raw/pfsConfig*.fits --transfer link
-makePfsDefects --lam
-butler write-curated-calibrations $DATASTORE lsst.obs.pfs.PfsSimulator --collection PFS-F/calib
+# Fail early if the manifest is bad or data are missing
+echo "Validating manifest $MANIFEST ..."
+if ! PROBLEMS=$(manifest validate); then
+    echo "$PROBLEMS" >&2
+    die "Manifest $MANIFEST failed validation (missing data?)"
+fi
 
-defineCombination.py $DATASTORE PFS-F object --where "visit.target_name = 'OBJECT'" --collection PFS-F/raw/pfsConfig --max-group-size 3
-defineCombination.py $DATASTORE PFS-F quartz --where "visit.target_name = 'FLAT' AND dither = 0" --collection PFS-F/raw/pfsConfig
+INSTRUMENT=$(manifest get instrument)  # e.g., lsst.obs.pfs.PrimeFocusSpectrograph
+INST=$(manifest get instrumentName)  # e.g., PFS
+CAMERAS=$(manifest cameras)
+BEGIN=$(manifest get validity.begin)  # Certification validity window
+END=$(manifest get validity.end)
+RAW="$INST/raw/sps,$INST/raw/pfsConfig"
+CALIB="$INST/calib"
+PROFILES_RUN=${RERUN//[^A-Za-z0-9_]/_}  # fiberProfiles run name: a dimension value
 
-# Calibs
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/calib -o "$RERUN"/bias -p $DRP_STELLA_DIR/pipelines/bias.yaml -d "instrument='PFS-F' AND visit.target_name = 'BIAS'" --fail-fast -c isr:doCrosstalk=False
-butler certify-calibrations $DATASTORE "$RERUN"/bias PFS-F/calib bias --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+# A fresh repo means we needn't check for products from a previous run
+if isSelected repo; then
+    FRESH_REPO=true
+else
+    FRESH_REPO=false
+    [[ -e "$DATASTORE/butler.yaml" ]] || die "Datastore $DATASTORE doesn't exist: run the 'repo' step"
+fi
 
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/calib -o "$RERUN"/dark -p '$DRP_STELLA_DIR/pipelines/dark.yaml' -d "instrument='PFS-F' AND visit.target_name = 'DARK'" --fail-fast -c isr:doCrosstalk=False
-butler certify-calibrations $DATASTORE "$RERUN"/dark PFS-F/calib dark --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+PIPETASK=(pipetask --long-log --log-level pfs=INFO run --register-dataset-types --fail-fast -j "$CORES"
+          -b "$DATASTORE" --instrument "$INSTRUMENT")
 
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/calib -o "$RERUN"/flat -p '$DRP_STELLA_DIR/pipelines/flat.yaml' -d "instrument='PFS-F' AND visit.target_name = 'FLAT'" --fail-fast -c isr:doCrosstalk=False
-butler certify-calibrations $DATASTORE "$RERUN"/flat PFS-F/calib fiberFlat --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+cat <<EOF
+PFS integration test
+    manifest:   $MANIFEST
+    datastore:  $DATASTORE
+    rerun:      $RERUN
+    cameras:    $CAMERAS
+    validity:   $BEGIN .. $END
+    cores:      $CORES
+    steps:     $SELECTED
+EOF
 
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/calib -o "$RERUN"/bootstrap -p '$DRP_STELLA_DIR/pipelines/bootstrap.yaml' -d "instrument='PFS-F' AND visit IN (11, 22)" --fail-fast -c isr:doCrosstalk=False
-butler certify-calibrations $DATASTORE "$RERUN"/bootstrap PFS-F/bootstrap detectorMap_bootstrap --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
 
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/bootstrap,PFS-F/calib -o "$RERUN"/detectorMap -p '$DRP_STELLA_DIR/pipelines/detectorMap.yaml' -d "instrument='PFS-F' AND visit.target_name = 'ARC'" -c isr:doCrosstalk=False -c measureCentroids:connections.calibDetectorMap=detectorMap_bootstrap -c gatherSlitOffsets:connections.slitOffsets=detectorMap_bootstrap.slitOffsets --fail-fast
-certifyDetectorMaps.py INTEGRATION $RERUN/detectorMap PFS-F/calib --instrument PFS-F --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+#
+# Helpers
+#
 
-defineFiberProfilesInputs.py $DATASTORE PFS-F integrationProfiles --bright 26 --bright 27
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/fiberProfilesInputs,PFS-F/raw/pfsConfig,PFS-F/calib -o "$RERUN"/fitFiberProfiles -p '$DRP_STELLA_DIR/pipelines/fitFiberProfiles.yaml' -d "profiles_run = 'integrationProfiles'" -c fitProfiles:profiles.profileSwath=2000 -c fitProfiles:profiles.profileOversample=3 -c fitProfiles:profiles.doScatteredLight=False --fail-fast
-# Alternate method of getting fiberProfiles: test that it doesn't fail
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/calib -o "$RERUN"/measureFiberProfiles -p '$DRP_STELLA_DIR/pipelines/measureFiberProfiles.yaml' -d "instrument='PFS-F' AND visit.target_name IN ('FLAT_ODD', 'FLAT_EVEN')" -c isr:doCrosstalk=False --fail-fast
-butler certify-calibrations $DATASTORE "$RERUN"/fitFiberProfiles PFS-F/calib fiberProfiles --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+# Print a command (in a form that can be copied and pasted) and run it
+run() {
+    local arg
+    printf '\n[%s] +' "$(date '+%Y-%m-%d %H:%M:%S')"
+    for arg in "$@"; do
+        if [[ "$arg" =~ ^[A-Za-z0-9_./=:,@%+#-]+$ ]]; then
+            printf ' %s' "$arg"
+        elif [[ "$arg" != *[\"\\\$\`]* ]]; then
+            printf ' "%s"' "$arg"  # Most readable for WHERE clauses
+        else
+            printf ' %q' "$arg"
+        fi
+    done
+    printf '\n'
+    "$@"
+}
 
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/calib -o "$RERUN"/fiberNorms -p '$DRP_STELLA_DIR/pipelines/fiberNorms.yaml' -d "instrument='PFS-F' AND visit.target_name = 'FLAT' AND dither = 0" -c isr:doCrosstalk=False -c reduceExposure:doApplyScreenResponse=False -c reduceExposure:doBlackSpotCorrection=False -c reduceExposure:doScatteredLight=False --fail-fast
-butler certify-calibrations $DATASTORE "$RERUN"/fiberNorms PFS-F/calib fiberNorms_calib --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+# Skip the current step (steps run in a subshell)
+skipStep() {
+    echo "Skipping step: $*"
+    exit "$SKIP_STATUS"
+}
 
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/calib -o "$RERUN"/skyNorms -p '$DRP_STELLA_DIR/pipelines/combineSkyNorms.yaml' -d "instrument='PFS-F' AND combination = 'object'" -c isr:doCrosstalk=False -c reduceExposure:doApplyScreenResponse=False -c reduceExposure:doBlackSpotCorrection=False -c reduceExposure:doScatteredLight=False -c reduceExposure:doApplyPfiCorrection=False -c skyNorms:fitFocalPlane.order=0 --fail-fast
-butler certify-calibrations $DATASTORE "$RERUN"/skyNorms PFS-F/calib skyNorms_calib --begin-date 2000-01-01T00:00:00 --end-date 2050-12-31T23:59:59
+# Print the -c arguments for config overrides from the manifest, one per line
+#
+# Note: 'set -e' doesn't apply inside command substitution, so functions used
+# there must check for errors explicitly, and callers must assign the result
+# to a variable (so that the status propagates) before using it.
+#
+# Usage: configArgs STEP [CAMERA]
+configArgs() {
+    local step=$1 camera=$2 overrides line
+    if [[ -n "$camera" ]]; then
+        overrides=$(manifest config "$step" --camera "$camera") || return 1
+    else
+        overrides=$(manifest config "$step") || return 1
+    fi
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && printf '%s\n%s\n' -c "$line"
+    done <<< "$overrides"
+    return 0
+}
 
-# Single exposure pipeline for observing
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/calib -o "$RERUN"/observing -p '$DRP_STELLA_DIR/pipelines/observing.yaml' -d "combination IN ('object', 'quartz')" --fail-fast -c isr:doCrosstalk=False -c reduceExposure:doApplyScreenResponse=False -c reduceExposure:doBlackSpotCorrection=False -c reduceExposure:doScatteredLight=False -c reduceExposure:doApplyPfiCorrection=False -c 'reduceExposure:targetType=[SCIENCE, SKY, FLUXSTD]'
+# Set the array named by $1 to the non-empty lines of $2
+# (bash 3 has no mapfile)
+readLines() {
+    local line
+    eval "$1=()"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && eval "$1+=(\"\$line\")"
+    done <<< "$2"
+    return 0
+}
 
-# Science pipeline
-pipetask run --register-dataset-types -j $CORES -b $DATASTORE --instrument lsst.obs.pfs.PfsSimulator -i PFS-F/raw/sps,PFS-F/raw/pfsConfig,PFS-F/calib,PFS-F/objectGroups -o "$RERUN"/science -p '$DRP_STELLA_DIR/pipelines/science.yaml' -d "combination = 'object'" --fail-fast -c isr:doCrosstalk=False -c fitFluxCal:fitFocalPlane.polyOrder=0 -c fitFluxCal:fluxRefMinReducedChi2=-1 -c fitFluxCal:fluxRefMaxReducedChi2=-1 -c reduceExposure:doApplyScreenResponse=False -c reduceExposure:doBlackSpotCorrection=False -c reduceExposure:doScatteredLight=False -c reduceExposure:doApplyPfiCorrection=False -c 'reduceExposure:targetType=[SCIENCE, SKY, FLUXSTD]' -c cosmicray:grouping=separate
+# Pipeline for a step: the manifest's steps.STEP.pipeline, or the default
+# Usage: pipelineFor STEP DEFAULT
+pipelineFor() {
+    local pipeline
+    if pipeline=$(manifest get "steps.$1.pipeline" 2>/dev/null) && [[ -n "$pipeline" ]]; then
+        echo "$pipeline"
+    else
+        echo "$2"
+    fi
+}
 
-# Exports products
-exportPfsProducts.py -b $DATASTORE -i PFS-F/raw/pfsConfig,"$RERUN"/science -o ${TARGET}_export
+# Does the manifest have a step?
+hasStep() {
+    manifest get "steps.$1" >/dev/null 2>&1
+}
 
-echo "Done with integration test."
+# Comma-separated list of visits
+joinVisits() {
+    local visits
+    visits=$(echo "$@" | tr ' ' '\n' | sed '/^$/d' | sort -nu | tr '\n' ',')
+    visits=${visits%,}
+    echo "${visits//,/, }"
+}
+
+# Do any of the named collections (or their children) exist?
+# Prints "NAME TYPE" lines for the collections that exist.
+#
+# We query only with globs (on the parent of each name), and filter the
+# results: an explicit collection name that doesn't exist is an error for
+# 'butler query-collections', but a glob without a match is not. The names
+# must not contain glob characters (RERUN is validated above).
+listCollections() {
+    local name glob seen=" " globs=()
+    for name in "$@"; do
+        if [[ "$name" == */* ]]; then
+            glob="${name%/*}/*"
+        else
+            glob="*"
+        fi
+        if [[ "$seen" != *" $glob "* ]]; then
+            seen+="$glob "
+            globs+=("$glob")
+        fi
+    done
+    butler query-collections "$DATASTORE" "${globs[@]}" --chains no-children |
+        awk -v names="$*" '
+            BEGIN { num = split(names, list, " ") }
+            $2 ~ /^(RUN|CHAINED|TAGGED|CALIBRATION)$/ {
+                for (ii = 1; ii <= num; ii++) {
+                    if ($1 == list[ii] || index($1, list[ii] "/") == 1) {
+                        print $1, $2
+                        break
+                    }
+                }
+            }'
+}
+
+# Remove output collections from a previous run of a step
+#
+# Only collections under $RERUN/ in this test's own datastore are touched.
+# Removing the RUN collections also removes their datasets' certifications
+# (see the comment at the top).
+cleanCollections() {
+    local name coll type listing chains=() runs=()
+    for name in "$@"; do
+        [[ "$name" == "$RERUN"/* ]] || die "Refusing to remove collection $name outside $RERUN/"
+    done
+    $FRESH_REPO && return 0
+    listing=$(listCollections "$@")
+    [[ -z "$listing" ]] && return 0
+    while read -r coll type; do
+        [[ "$coll" == "$RERUN"/* ]] || die "Refusing to remove collection $coll outside $RERUN/"
+        if [[ "$type" == RUN ]]; then
+            runs+=("$coll")
+        else
+            chains+=("$coll")
+        fi
+    done <<< "$listing"
+    echo "Removing outputs of a previous run: ${chains[*]} ${runs[*]}"
+    for coll in "${chains[@]}"; do
+        run butler remove-collections --no-confirm --remove-from-parents "$DATASTORE" "$coll"
+    done
+    for coll in "${runs[@]}"; do
+        run butler remove-runs --no-confirm --force "$DATASTORE" "$coll"
+    done
+}
+
+# Do datasets of a type exist in a collection?
+# Usage: hasDatasets DATASET_TYPE COLLECTION WHERE
+hasDatasets() {
+    local datasetType=$1 collection=$2 where=$3
+    butler query-datasets "$DATASTORE" "$datasetType" --collections "$collection" --where "$where" \
+        --limit 1 2>/dev/null | grep -q "^$datasetType[[:space:]]"
+}
+
+# Certify calibs from a collection into $CALIB with the manifest's validity
+# Usage: certify COLLECTION DATASET_TYPE
+certify() {
+    local collection=$1 datasetType=$2
+    if ! run butler certify-calibrations "$DATASTORE" "$collection" "$CALIB" "$datasetType" \
+        --begin-date "$BEGIN" --end-date "$END"
+    then
+        echo "Certifying $datasetType from $collection into $CALIB failed." >&2
+        echo "If that's because an overlapping $datasetType is already certified, decertify it with:" >&2
+        echo "    butlerDecertify.py $DATASTORE $CALIB $datasetType --begin-date $BEGIN --end-date $END" >&2
+        return 1
+    fi
+}
+
+
+#
+# Steps
+#
+# Each runs in a subshell with 'set -e'.
+#
+
+step_repo() {
+    [[ -n "$DATASTORE" && "$DATASTORE" != / ]] || die "Bad datastore: '$DATASTORE'"
+    run rm -rf "$DATASTORE" "$EXPORT"
+    run makePfsTestRepo.py "$DATASTORE" --instrument "$INST"
+}
+
+step_ingest() {
+    local rawFiles=() files pfsConfigDir pfsConfigs existing
+    if ! $FRESH_REPO; then
+        existing=$(listCollections "$INST/raw/sps")
+        [[ -z "$existing" ]] || die "Raw data have already been ingested; rerun the 'repo' step to start afresh"
+    fi
+    files=$(manifest rawFiles)
+    readLines rawFiles "$files"
+    [[ ${#rawFiles[@]} -gt 0 ]] || die "No raw files in manifest"
+    echo "Ingesting ${#rawFiles[@]} raw files"
+    run butler ingest-raws "$DATASTORE" "${rawFiles[@]}" --ingest-task lsst.obs.pfs.gen3.PfsRawIngestTask \
+        --transfer link --fail-fast
+
+    # ingestPfsConfig.py needs explicit filenames, not quoted globs
+    pfsConfigDir=$(manifest path raw.pfsConfig)
+    pfsConfigs=("$pfsConfigDir"/pfsConfig-0x*-*.fits)
+    [[ -e "${pfsConfigs[0]}" ]] || die "No pfsConfig files in $pfsConfigDir"
+    run ingestPfsConfig.py "$DATASTORE" "$INST" "$INST/raw/pfsConfig" "${pfsConfigs[@]}" --transfer link
+
+    run butler write-curated-calibrations "$DATASTORE" "$INST" --collection "$CALIB"
+}
+
+# Fake fiberFlat: real data has no quartz flats in the integration test
+step_flat() {
+    local flatDir="$PREFIX/fakeFlat" ecsv camera arm spectrograph
+    cleanCollections "$RERUN/fakeFlat"
+    run rm -rf "$flatDir"
+    run mkdir -p "$flatDir"
+    run makeFakeFlat.py "$flatDir"  # Writes all b,r,m cameras (~200 MB each)
+
+    # Ingest only the manifest cameras
+    ecsv="$flatDir/fiberFlat.ecsv"
+    {
+        echo "# %ECSV 1.0"
+        echo "# ---"
+        echo "# datatype:"
+        echo "# - {name: filename, datatype: string}"
+        echo "# - {name: instrument, datatype: string}"
+        echo "# - {name: arm, datatype: string}"
+        echo "# - {name: spectrograph, datatype: int64}"
+        echo "# - {name: detector, datatype: int64}"
+        echo "# schema: astropy-2.0"
+        echo "filename instrument arm spectrograph detector"
+        for camera in $CAMERAS; do
+            arm=${camera:0:1}
+            spectrograph=${camera:1}
+            [[ -e "$flatDir/pfsFakeFlat-$camera.fits" ]] || die "makeFakeFlat.py didn't write $camera"
+            echo "$flatDir/pfsFakeFlat-$camera.fits $INST $arm $spectrograph -1"
+        done
+    } > "$ecsv"
+    # Idempotent: no error if it already exists with the same definition
+    run butler register-dataset-type "$DATASTORE" fiberFlat ExposureF instrument arm spectrograph \
+        --is-calibration
+    run butler ingest-files "$DATASTORE" fiberFlat "$RERUN/fakeFlat" "$ecsv" --transfer copy
+    run rm -rf "$flatDir"  # The datastore has its own copies
+    certify "$RERUN/fakeFlat" fiberFlat
+}
+
+step_bias() {
+    local where config=() args pipeline
+    where=$(manifest where bias)
+    args=$(configArgs bias)
+    readLines config "$args"
+    pipeline=$(pipelineFor bias "$DRP_STELLA_DIR/pipelines/bias.yaml")
+    cleanCollections "$RERUN/bias"
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/bias" -p "$pipeline" -d "$where" "${config[@]}"
+    certify "$RERUN/bias" bias
+}
+
+step_dark() {
+    local where config=() args pipeline
+    where=$(manifest where dark)
+    args=$(configArgs dark)
+    readLines config "$args"
+    pipeline=$(pipelineFor dark "$DRP_STELLA_DIR/pipelines/dark.yaml")
+    cleanCollections "$RERUN/dark"
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/dark" -p "$pipeline" -d "$where" "${config[@]}"
+    certify "$RERUN/dark" dark
+}
+
+# Bootstrap detectorMap: run once per camera, since the config (e.g.,
+# spectralOffset) is per-camera. The results are certified into $CALIB as
+# detectorMap_bootstrap, which is where the detectorMap step finds them.
+step_bootstrap() {
+    local camera cameras where config=() args pipeline
+    cameras=$(manifest cameras --step bootstrap)
+    pipeline=$(pipelineFor bootstrap "$DRP_STELLA_DIR/pipelines/bootstrap.yaml")
+    cleanCollections "$RERUN/bootstrap"
+    for camera in $cameras; do
+        where=$(manifest where bootstrap --camera "$camera")
+        args=$(configArgs bootstrap "$camera")
+        readLines config "$args"
+        run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/bootstrap/$camera" -p "$pipeline" -d "$where" \
+            "${config[@]}"
+        certify "$RERUN/bootstrap/$camera" detectorMap_bootstrap
+    done
+}
+
+step_detectorMap() {
+    local where config=() args pipeline
+    where=$(manifest where detectorMap)
+    args=$(configArgs detectorMap)
+    readLines config "$args"
+    pipeline=$(pipelineFor detectorMap "$DRP_STELLA_DIR/pipelines/detectorMap.yaml")
+    cleanCollections "$RERUN/detectorMap"
+    # The bootstrap detectorMaps are certified in $CALIB
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMap" -p "$pipeline" -d "$where" \
+        -c measureCentroids:connections.calibDetectorMap=detectorMap_bootstrap \
+        -c gatherSlitOffsets:connections.slitOffsets=detectorMap_bootstrap.slitOffsets \
+        "${config[@]}"
+    # Ingests into run $RERUN/detectorMap/certify, and certifies as detectorMap_calib
+    run certifyDetectorMaps.py "$DATASTORE" "$RERUN/detectorMap" "$CALIB" --instrument "$INST" \
+        --begin-date "$BEGIN" --end-date "$END"
+}
+
+step_fiberProfiles() {
+    local profiles line words=() defineArgs=() config=() args pipeline cameraWhere
+    cleanCollections "$RERUN/fiberProfiles"
+
+    # Define the inputs. Each line of 'pfsManifest.py profiles' holds the
+    # --bright/--dark arguments for one group. This can't be redone with the
+    # same name, so reuse an existing definition.
+    if ! $FRESH_REPO && hasDatasets profiles_visits "$INST/fiberProfilesInputs" \
+        "instrument = '$INST' AND profiles_run = '$PROFILES_RUN'"
+    then
+        echo "Reusing existing fiberProfiles inputs for profiles_run=$PROFILES_RUN"
+        echo "(if the manifest's fiberProfiles groups changed, rerun from the 'repo' step)"
+    else
+        profiles=$(manifest profiles)
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            read -r -a words <<< "$line"
+            defineArgs+=("${words[@]}")
+        done <<< "$profiles"
+        [[ ${#defineArgs[@]} -gt 0 ]] || die "No fiberProfiles groups in manifest"
+        run defineFiberProfilesInputs.py "$DATASTORE" "$INST" "$PROFILES_RUN" "${defineArgs[@]}"
+    fi
+
+    cameraWhere=$(manifest cameraWhere --step fiberProfiles)
+    args=$(configArgs fiberProfiles)
+    readLines config "$args"
+    pipeline=$(pipelineFor fiberProfiles "$DRP_STELLA_DIR/pipelines/fitFiberProfiles.yaml")
+    run "${PIPETASK[@]}" -i "$RAW,$INST/fiberProfilesInputs,$CALIB" -o "$RERUN/fiberProfiles" \
+        -p "$pipeline" -d "instrument = '$INST' AND profiles_run = '$PROFILES_RUN' AND $cameraWhere" \
+        "${config[@]}"
+    certify "$RERUN/fiberProfiles" fiberProfiles
+}
+
+# Alternate method of getting fiberProfiles: a smoke test that it doesn't
+# fail. The output is renamed so it can't be confused with the certified
+# fiberProfiles; never certify it or use it as an input. The default is the
+# first bright exposure of the first fiberProfiles group (MOD4: only HOME
+# fibers are lit); the manifest can override with a measureFiberProfiles step.
+# This is a separate step, and its failure doesn't stop the run.
+step_measureFiberProfiles() {
+    local where config=() args pipeline cameraWhere first visit
+    cleanCollections "$RERUN/measureFiberProfiles"
+    pipeline=$(pipelineFor measureFiberProfiles "$DRP_STELLA_DIR/pipelines/measureFiberProfiles.yaml")
+    if hasStep measureFiberProfiles; then
+        where=$(manifest where measureFiberProfiles)
+        args=$(configArgs measureFiberProfiles)
+        readLines config "$args"
+    else
+        cameraWhere=$(manifest cameraWhere --step fiberProfiles)
+        first=$(manifest profiles)
+        first=${first%%$'\n'*}
+        first=${first#--bright }
+        visit=${first%%[!0-9]*}
+        [[ -n "$visit" ]] || die "Can't determine a bright fiberProfiles visit"
+        where="instrument = '$INST' AND visit IN ($visit) AND $cameraWhere"
+        config=(-c 'measureProfiles:targetType=[HOME]')
+    fi
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/measureFiberProfiles" -p "$pipeline" -d "$where" \
+        -c combineProfiles:connections.merged=fiberProfiles_measured "${config[@]}"
+}
+
+step_fiberNorms() {
+    local where config=() args pipeline
+    where=$(manifest where fiberNorms)
+    args=$(configArgs fiberNorms)
+    readLines config "$args"
+    pipeline=$(pipelineFor fiberNorms "$DRP_STELLA_DIR/pipelines/fiberNorms.yaml")
+    cleanCollections "$RERUN/fiberNorms"
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/fiberNorms" -p "$pipeline" -d "$where" "${config[@]}"
+    certify "$RERUN/fiberNorms" fiberNorms_calib
+}
+
+# Single-exposure pipeline, as used at the telescope.
+#
+# Default (no 'observing' step in the manifest): the fiberNorms quartz (which
+# exercises the per-exposure fiberNorms) plus the first science visit. There
+# is no skyNorms_calib, so we don't apply skyNorms.
+observingVisits() {
+    local quartz science
+    if hasStep observing; then
+        manifest visits observing || return 1
+    else
+        quartz=$(manifest visits fiberNorms) || return 1
+        science=$(manifest visits science) || return 1
+        echo "$quartz ${science%% *}"
+    fi
+}
+
+step_observing() {
+    local where config=() args pipeline visits cameraWhere
+    if hasStep observing; then
+        where=$(manifest where observing)
+        args=$(configArgs observing)
+        readLines config "$args"
+    else
+        visits=$(observingVisits)
+        cameraWhere=$(manifest cameraWhere)
+        where="instrument = '$INST' AND visit IN ($(joinVisits "$visits")) AND $cameraWhere"
+        config=(-c reduceExposure:doApplySkyNorms=False)
+    fi
+    pipeline=$(pipelineFor observing "$DRP_STELLA_DIR/pipelines/observing.yaml")
+    cleanCollections "$RERUN/observing"
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/observing" -p "$pipeline" -d "$where" "${config[@]}"
+}
+
+step_science() {
+    local visits cameraWhere config=() args pipeline
+    visits=$(manifest visits science)
+    cameraWhere=$(manifest cameraWhere --step science)
+    args=$(configArgs science)
+    readLines config "$args"
+    pipeline=$(pipelineFor science "$DRP_STELLA_DIR/pipelines/science.yaml")
+    cleanCollections "$RERUN/science"
+
+    # This can't be redone with the same name, so reuse an existing definition
+    if ! $FRESH_REPO && hasDatasets objectGroupMap "$INST/objectGroups" \
+        "instrument = '$INST' AND combination = 'object'"
+    then
+        echo "Reusing existing combination 'object'"
+        echo "(if the manifest's science visits changed, rerun from the 'repo' step)"
+    else
+        # shellcheck disable=SC2086
+        # Options before the positionals: older argparse rejects the (nargs='*')
+        # visits if they follow an option.
+        run defineCombination.py --collections "$INST/raw/pfsConfig" "$DATASTORE" "$INST" object $visits
+    fi
+
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB,$INST/objectGroups" -o "$RERUN/science" -p "$pipeline" \
+        -d "instrument = '$INST' AND combination = 'object' AND $cameraWhere" "${config[@]}"
+}
+
+# drp_qa: the gated metrics (imageQualityQa, dmLineResiduals) and
+# reductionStats on the science visits and the fiberNorms quartz, plus
+# fiberProfilesQa on the certified fiberProfiles. extractionQa is heavy and
+# produces only plots, and twilightFluxQa needs twilights, so we skip them.
+#
+# No visit may be reduced in two of the input collections, or find-first would
+# silently pick one: the default observing step reduces the same visits as the
+# science and fiberNorms steps, so its outputs are included only if the
+# manifest's observing visits are disjoint from those.
+#
+# The drp_qa tasks log and write nothing on failure, but the quanta succeed,
+# so the checks must test the outputs exist.
+step_qa() {
+    local visits quartz observing inputs cameraWhere first
+    [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
+    cleanCollections "$RERUN/qa"
+
+    visits=$(manifest visits science)
+    quartz=$(manifest visits fiberNorms)
+    visits="$visits $quartz"
+    inputs="$RAW,$CALIB,$RERUN/science,$RERUN/fiberNorms"
+    if hasStep observing; then
+        observing=$(manifest visits observing)
+        if [[ -z "$(comm -12 <(echo "$visits" | tr ' ' '\n' | sed '/^$/d' | sort -u) \
+                             <(echo "$observing" | tr ' ' '\n' | sed '/^$/d' | sort -u))" ]]; then
+            visits="$visits $observing"
+            inputs="$inputs,$RERUN/observing"
+        else
+            echo "Not including observing outputs in QA: visits overlap with science/fiberNorms"
+        fi
+    fi
+    cameraWhere=$(manifest cameraWhere)
+
+    # Same inputs for both, so they can share the output collection
+    run "${PIPETASK[@]}" -i "$inputs" -o "$RERUN/qa" \
+        -p "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats" \
+        -d "instrument = '$INST' AND visit IN ($(joinVisits "$visits")) AND $cameraWhere"
+
+    # fiberProfilesQa measures the certified calibration; the visit just
+    # selects the calib and pfsConfig, so one visit suffices.
+    first=$(manifest visits science | awk '{ print $1 }')
+    run "${PIPETASK[@]}" -i "$inputs" -o "$RERUN/qa" -p "$DRP_QA_DIR/pipelines/fiberProfilesQa.yaml" \
+        -d "instrument = '$INST' AND visit = $first AND $cameraWhere"
+}
+
+step_export() {
+    [[ -n "$EXPORT" && "$EXPORT" != / ]] || die "Bad export directory: '$EXPORT'"
+    run rm -rf "$EXPORT"
+    run exportPfsProducts.py -b "$DATASTORE" -i "$INST/raw/pfsConfig,$RERUN/science" -o "$EXPORT"
+}
+
+step_checks() {
+    run rm -rf "$PREFIX/checks"  # Don't leave stale results
+    run pfsPipe2dChecks.py run "$DATASTORE" --manifest "$MANIFEST" --rerun "$RERUN" \
+        --outdir "$PREFIX/checks" --timings "$TIMINGS"
+}
+
+
+#
+# Driver
+#
+
+STEP_NAMES=()  # Steps run in this invocation
+STEP_SECONDS=()  # Wall time of each step
+STEP_STATUSES=()  # Status of each step: OK, FAIL or SKIP
+NONFATAL_FAILED=()  # Non-fatal steps that failed
+CURRENT_STEP=  # Step currently running
+CURRENT_START=  # Start time of current step (epoch seconds)
+START_TIME=$(date +%s)
+
+# Record timing of a step in this invocation and in the timings file
+# Usage: recordStep NAME START END STATUS
+recordStep() {
+    STEP_NAMES+=("$1")
+    STEP_SECONDS+=($(($3 - $2)))
+    STEP_STATUSES+=("$4")
+    printf '%s\t%d\t%d\t%s\n' "$1" "$2" "$3" "$4" >> "$TIMINGS"
+}
+
+summary() {
+    local status=$? ii total=0 failed= name names
+    if [[ -n "$CURRENT_STEP" ]]; then
+        # Interrupted
+        recordStep "$CURRENT_STEP" "$CURRENT_START" "$(date +%s)" FAIL
+        CURRENT_STEP=
+    fi
+    echo
+    echo "==================== Integration test summary ===================="
+    printf '%-21s %8s  %s\n' STEP SECONDS STATUS
+    for ((ii = 0; ii < ${#STEP_NAMES[@]}; ii++)); do
+        name=${STEP_NAMES[$ii]}
+        printf '%-21s %8d  %s\n' "$name" "${STEP_SECONDS[$ii]}" "${STEP_STATUSES[$ii]}"
+        total=$((total + STEP_SECONDS[ii]))
+        if [[ "${STEP_STATUSES[$ii]}" == FAIL && -z "$failed" && " ${NONFATAL_FAILED[*]} " != *" $name "* ]]
+        then
+            failed=$name  # The step that stopped the run
+        fi
+    done
+    printf '%-21s %8d\n' TOTAL "$total"
+    echo "Elapsed: $(($(date +%s) - START_TIME)) seconds; timings in $TIMINGS"
+    for name in "${NONFATAL_FAILED[@]}"; do
+        echo "Non-fatal step '$name' FAILED; see $LOGDIR/$name.log"
+    done
+    if [[ -n "$failed" ]]; then
+        echo "FAILED in step '$failed'; see $LOGDIR/$failed.log"
+        echo "Once fixed, resume with: -s $(resumeSteps "$failed")"
+        [[ $status -ne 0 ]] || status=1
+    elif [[ ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
+        echo "FAILED in non-fatal step(s): ${NONFATAL_FAILED[*]}"
+        names="${NONFATAL_FAILED[*]}"
+        isSelected checks && names+=" checks"
+        echo "Once fixed, rerun with: -s ${names// /,}"
+        [[ $status -ne 0 ]] || status=1
+    elif [[ $status -ne 0 ]]; then
+        echo "FAILED (exit status $status)"
+    else
+        echo "Done with integration test."
+    fi
+    exit "$status"
+}
+
+# Comma-separated list of selected steps from the named step on
+#
+# The ingest step can't be rerun on its own (it refuses to run once raw data
+# have been ingested), so resuming from it starts from the repo step.
+resumeSteps() {
+    local name found=false result= from=$1
+    [[ "$from" == ingest ]] && from=repo
+    for name in $ALL_STEPS; do
+        [[ "$name" == "$from" ]] && found=true
+        if $found && { isSelected "$name" || [[ "$name" == "$from" ]]; }; then
+            result+="$name,"
+        fi
+    done
+    echo "${result%,}"
+}
+
+trap summary EXIT
+trap 'exit 130' INT TERM
+
+if isSelected repo && [[ -e "$TIMINGS" ]]; then
+    mv "$TIMINGS" "$TIMINGS.prev"
+fi
+mkdir -p "$LOGDIR"
+
+for name in $ALL_STEPS; do
+    isSelected "$name" || continue
+    echo
+    echo "==================== $(date '+%Y-%m-%d %H:%M:%S') START $name ===================="
+    CURRENT_STEP=$name
+    CURRENT_START=$(date +%s)
+    # Run in a subshell, so 'set -e' applies inside the step (it wouldn't in
+    # a conditional context).
+    set +e
+    ( set -e; "step_$name" ) 2>&1 | tee "$LOGDIR/$name.log"
+    status=${PIPESTATUS[0]}
+    set -e
+    end=$(date +%s)
+    CURRENT_STEP=
+    case $status in
+        0) stepStatus=OK ;;
+        "$SKIP_STATUS") stepStatus=SKIP ;;
+        *) stepStatus=FAIL ;;
+    esac
+    recordStep "$name" "$CURRENT_START" "$end" "$stepStatus"
+    echo "==================== $(date '+%Y-%m-%d %H:%M:%S') END $name: $stepStatus" \
+         "($((end - CURRENT_START)) s) ===================="
+    if [[ "$stepStatus" == FAIL ]]; then
+        if [[ " $NONFATAL_STEPS " == *" $name "* ]]; then
+            warn "Step $name failed; carrying on, but the final status will be nonzero"
+            NONFATAL_FAILED+=("$name")
+        else
+            exit "$status"
+        fi
+    fi
+done
+if [[ ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
+    exit 1
+fi
