@@ -36,7 +36,8 @@ if [[ "$(uname -s)" == Darwin ]]; then
     fi
 fi
 
-ALL_STEPS="repo ingest flat bias dark bootstrap detectorMap fiberProfiles measureFiberProfiles fiberNorms observing"
+ALL_STEPS="repo ingest flat bias dark bootstrap imagePsf detectorMap fiberProfiles measureFiberProfiles fiberNorms"
+ALL_STEPS+=" observing"
 ALL_STEPS+=" science qa export checks"
 # Steps whose failure doesn't stop the run (but makes the final status nonzero)
 NONFATAL_STEPS="measureFiberProfiles qa export"
@@ -179,6 +180,7 @@ requiredCommands() {
             repo) echo makePfsTestRepo.py ;;
             ingest) echo ingestPfsConfig.py ;;
             flat) echo makeFakeFlat.py ;;
+            imagePsf) echo certifyImagePsfs.py ;;
             detectorMap) echo certifyDetectorMaps.py ;;
             fiberProfiles) echo defineFiberProfilesInputs.py ;;
             science) echo defineCombination.py ;;
@@ -570,6 +572,40 @@ step_bootstrap() {
     done
 }
 
+# The imagePsf (2D PSF of the camera, from isolated arc lines) is used to
+# correct the trace centroids in the detectorMap fit and the reductions. It's
+# fit from a sparse ("shaka") Ne arc, plus a dense arc where Ne has few lines
+# (b). It needs only an approximate detectorMap, adjusted to each exposure
+# using the arc lines, so we use the bootstrap detectorMap. There are no
+# fiberProfiles yet, so we use boxcar extraction (only used for the
+# scattered-light model) and don't apply fiberNorms.
+step_imagePsf() {
+    local where config=() args pipeline
+    if ! hasStep imagePsf; then
+        # Don't leave an imagePsf certified by an earlier run to be used
+        cleanCollections "$RERUN/imagePsf"
+        skipStep "no imagePsf step in the manifest; the traces won't be corrected"
+    fi
+    where=$(manifest where imagePsf)
+    args=$(configArgs imagePsf)
+    readLines config "$args"
+    pipeline=$(pipelineFor imagePsf "$DRP_STELLA_DIR/pipelines/fitImagePsf.yaml#fit")
+    cleanCollections "$RERUN/imagePsf"
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/imagePsf" -p "$pipeline" -d "$where" \
+        -c reduceExposure:connections.detectorMap=detectorMap_bootstrap \
+        -c calibsForVisit:connections.detectorMap=detectorMap_bootstrap \
+        -c reduceExposure:doBoxcarExtraction=True \
+        -c reduceExposure:doApplyFiberNorms=False \
+        -c reduceExposure:doApplySkyNorms=False \
+        "${config[@]}"
+    # The pipeline only registers imagePsf_candidate (it deliberately has no
+    # imagePsf input). Idempotent: no error if it exists with the same definition.
+    run butler register-dataset-type "$DATASTORE" imagePsf Psf instrument arm spectrograph --is-calibration
+    # Ingests into run $RERUN/imagePsf/certify, and certifies as imagePsf
+    run certifyImagePsfs.py "$DATASTORE" "$RERUN/imagePsf" "$CALIB" --instrument "$INST" \
+        --begin-date "$BEGIN" --end-date "$END"
+}
+
 step_detectorMap() {
     local where config=() args pipeline
     where=$(manifest where detectorMap)
@@ -577,7 +613,8 @@ step_detectorMap() {
     readLines config "$args"
     pipeline=$(pipelineFor detectorMap "$DRP_STELLA_DIR/pipelines/detectorMap.yaml")
     cleanCollections "$RERUN/detectorMap"
-    # The bootstrap detectorMaps are certified in $CALIB
+    # The bootstrap detectorMaps (and the imagePsf, used to correct the trace
+    # centroids) are certified in $CALIB
     run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMap" -p "$pipeline" -d "$where" \
         -c measureCentroids:connections.calibDetectorMap=detectorMap_bootstrap \
         -c gatherSlitOffsets:connections.slitOffsets=detectorMap_bootstrap.slitOffsets \

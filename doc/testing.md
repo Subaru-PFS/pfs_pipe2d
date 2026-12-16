@@ -15,7 +15,7 @@ it too.
 The data are in the `drp_stella_data` package (git-lfs). They are a Run 31
 subset of b1 and r1 data, as unmodified telescope files:
 
-- `raw/sps/PFSA%06d%1d%1d.fits`: 52 raw images (26 visits x {b1, r1}).
+- `raw/sps/PFSA%06d%1d%1d.fits`: 54 raw images (27 visits x {b1, r1}).
 - `raw/pfsConfig/pfsConfig-0x%016x-%06d.fits`: one per visit.
 - `manifest.yaml`: describes what each visit is for (see below).
 - `checks/baseline.json`: regression baseline for the checks.
@@ -28,6 +28,7 @@ Visit roles (from `manifest.yaml`):
 | bias | 152324..152326 | biases |
 | dark | 152348..152350 | darks |
 | bootstrap | 152439, 152445 | IIS Ne arc + IIS quartz (engineering fibers) |
+| imagePsf | b1: 155885, 152671; r1: 155885 | sparse ("shaka") Ne arc; plus a dense HgCd arc for b, where Ne has few lines |
 | detectorMap | 152652, 152662, 152665, 152668, 152671, 152675 | quartz trace + one arc per lamp (Ar, Xe, Kr, HgCd, Ne) |
 | fiberProfiles | 2 of the 4 MOD4 groups: 153013..153017:2 + darks 153005..153006; 153645..153649:2 + darks 153637..153638 | 3 slit dithers (home, -0.2 pix, +0.2 pix) + 2 darks per group |
 | fiberNorms | 152652 | quartz |
@@ -73,6 +74,7 @@ Steps run in this order. Each one can be run on its own with `-s`.
 | `bias` | `bias.yaml`; certify | `$RERUN/bias` |
 | `dark` | `dark.yaml`; certify | `$RERUN/dark` |
 | `bootstrap` | `bootstrap.yaml`, once per camera; certify `detectorMap_bootstrap` | `$RERUN/bootstrap/<camera>` |
+| `imagePsf` | `fitImagePsf.yaml#fit`, starting from the bootstrap detectorMap, with boxcar extraction (there are no fiberProfiles yet); certify `imagePsf` (used to correct the trace centroids in the detectorMap fit and the reductions) | `$RERUN/imagePsf` |
 | `detectorMap` | `detectorMap.yaml`, starting from the bootstrap; certify `detectorMap_calib` | `$RERUN/detectorMap` |
 | `fiberProfiles` | `defineFiberProfilesInputs.py` + `fitFiberProfiles.yaml`; certify | `$RERUN/fiberProfiles` |
 | `measureFiberProfiles` | Smoke test of `measureFiberProfiles.yaml` on one bright profile exposure (output renamed `fiberProfiles_measured`, never certified) | `$RERUN/measureFiberProfiles` |
@@ -101,7 +103,7 @@ Set up the stack, the packages under test, drp_qa and fluxmodeldata:
 source /path/to/stack/loadLSST.bash
 setup pfs_pipe2d                      # or setup -jr for each package being tested:
 setup -jr /path/to/datamodel
-setup -jr /path/to/obs_pfs
+setup -jr /path/to/obs_pfs             # the imagePsf needs drp_stella and obs_pfs with PIPE2D-1823
 setup -jr /path/to/drp_pfs_data
 setup -jr /path/to/drp_stella
 setup -jr /path/to/drp_qa             # optional: without it the qa step and drp_qa checks SKIP
@@ -222,6 +224,9 @@ checks:
 
 - Visits: an int, `"a..b"` (inclusive), `"a..b:s"` (step `s`), or a list of
   these.
+- Any step may have `cameraVisits` (mapping of camera to visits), which
+  replaces the step's `visits` for those cameras (e.g., the imagePsf uses an
+  extra arc for b).
 - Any step may have `config` (list of `label:field=value`), `cameraConfig`
   (appended when that camera is processed alone), `cameras` (subset of the
   top-level cameras) and `pipeline` (alternative pipeline yaml).
@@ -249,7 +254,7 @@ tiers:
 |---|---|
 | `completeness` | Every calib certified; every product each step should write, per camera/visit; fiber/target coverage of pfsMerged, pfsCalibrated, pfsCoadd |
 | `sanity` | Pixel checks on pfsMerged, pfsArm, pfsCalibrated, pfsCoadd (unmasked fraction over b+r, finite positive variance, sky, LSF); flux standards fitted by fitFluxReference |
-| `calibQuality` | detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening); fiberProfiles coverage; fiberNorms |
+| `calibQuality` | imagePsf size, and that the detectorMap fit corrected its traces with it; detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening); fiberProfiles coverage; fiberNorms |
 | `drpQa` | drp_qa's own `gate` per image; `reductionStats`; fiberProfilesQa wing excess (WARN at most). SKIP if drp_qa isn't set up |
 | `performance` | Step status and wall time from `timings.tsv` (total over `maxWallTime` is a WARN); per-task CPU and max RSS |
 | `regression` | Metrics against `checks/baseline.json` |

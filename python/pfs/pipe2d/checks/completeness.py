@@ -22,8 +22,12 @@ CALIBS = {
     "detectorMap_calib": "camera",
     "fiberProfiles": "camera",
     "fiberNorms_calib": "arm",
+    "imagePsf": "camera",
 }
 """Calibrations that must be certified, and their granularity"""
+
+CALIB_STEPS = {"imagePsf": "imagePsf"}
+"""Calibrations that are only expected if the manifest has a step"""
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ class Expected:
 EXPECTED = (
     Expected("bias", "bias", "camera"),
     Expected("dark", "dark", "camera"),
+    Expected("imagePsf", "imagePsf_candidate", "camera"),
     Expected("detectorMap", "centroids", "visitCamera"),
     Expected("detectorMap", "detectorMap_candidate", "camera"),
     Expected("detectorMap", "detectorMapLines", "camera"),
@@ -131,9 +136,14 @@ def checkCalibs(context: Context) -> Iterator[Result]:
         yield Result(Status.FAIL, f"Calibration collection {context.calib} not found")
         return
     for datasetType, per in CALIBS.items():
+        step = CALIB_STEPS.get(datasetType)
+        if step is not None and not context.hasStep(step):
+            yield Result(Status.SKIP, f"Step {step!r} is not in the manifest", name=datasetType)
+            continue
         refs = context.query(datasetType, context.calib, findFirst=False)
         found = {_keyOf(ref.dataId, per) for ref in refs}
-        expected = set(context.cameras if per == "camera" else context.arms)
+        cameras = context.stepCameras(step) if step is not None else context.cameras
+        expected = set(cameras if per == "camera" else (camera[0] for camera in cameras))
         missing = expected - found
         if missing:
             yield Result(
@@ -195,7 +205,15 @@ def checkProducts(context: Context) -> Iterator[Result]:
         elif expected.per == "visit":
             want = set(constraints["visit"])
         elif expected.per == "visitCamera":
-            want = {(visit, camera) for visit in constraints["visit"] for camera in cameras}
+            source = expected.visits or expected.step
+            if source in ("observing", "qa"):
+                want = {(visit, camera) for visit in constraints["visit"] for camera in cameras}
+            else:  # The manifest may have different visits for each camera (cameraVisits)
+                want = {
+                    (visit, camera)
+                    for camera in cameras
+                    for visit in context.manifest.visits(source, camera)
+                }
         else:
             want = {"any"}
         missing = want - found

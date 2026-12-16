@@ -606,3 +606,80 @@ def testDataManifest():
     for step in manifest.steps:
         assert manifest.visits(step)
         manifest.where(step)
+
+
+CAMERA_VISITS = """
+  imagePsf:
+    cameraVisits:
+      b1: [7, 11]
+      r1: 7
+"""
+
+
+class TestCameraVisits:
+    """Steps with different visits for each camera"""
+
+    @pytest.fixture
+    def cvManifest(self, tmp_path):
+        path = tmp_path / "manifest.yaml"
+        path.write_text(MANIFEST.replace("steps:\n", "steps:" + CAMERA_VISITS, 1))
+        return Manifest.read(str(path))
+
+    def testVisits(self, cvManifest):
+        assert cvManifest.visits("imagePsf") == [7, 11]
+        assert cvManifest.visits("imagePsf", "b1") == [7, 11]
+        assert cvManifest.visits("imagePsf", "r1") == [7]
+
+    def testWhere(self, cvManifest):
+        where = cvManifest.where("imagePsf")
+        assert where == (
+            "instrument = 'PFS' AND ((visit IN (7, 11) AND (arm IN ('b') AND spectrograph IN (1))) OR "
+            "(visit IN (7) AND (arm IN ('r') AND spectrograph IN (1))))"
+        )
+        assert cvManifest.where("imagePsf", "r1") == (
+            "instrument = 'PFS' AND visit IN (7) AND (arm IN ('r') AND spectrograph IN (1))"
+        )
+
+    def testRawFiles(self, cvManifest):
+        names = [os.path.basename(path) for path in cvManifest.rawFiles("imagePsf")]
+        assert names == ["PFSA00000711.fits", "PFSA00000712.fits", "PFSA00001111.fits"]
+
+    def testDefaultVisits(self, tmp_path):
+        """Cameras without cameraVisits use the step's visits"""
+        path = tmp_path / "manifest.yaml"
+        text = CAMERA_VISITS.replace("      r1: 7\n", "")
+        text = text.replace("    cameraVisits:", "    visits: 7\n    cameraVisits:")
+        path.write_text(MANIFEST.replace("steps:\n", "steps:" + text, 1))
+        manifest = Manifest.read(str(path))
+        assert manifest.visits("imagePsf", "r1") == [7]
+        assert manifest.visits("imagePsf", "b1") == [7, 11]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "  imagePsf:\n    cameraVisits: {b1: [7]}\n",  # r1 has no visits
+            "  imagePsf:\n    cameraVisits: {n1: [7]}\n",  # Not a step camera
+            "  imagePsf:\n    cameraVisits: [7]\n",
+            "  imagePsf:\n    cameraVisits: {b1: 'x', r1: 7}\n",
+            "  imagePsf:\n    cameraVisits: {b1: 7, r1: 7}\n    groups: [{bright: 8}]\n",
+        ],
+    )
+    def testBad(self, tmp_path, text):
+        path = tmp_path / "manifest.yaml"
+        path.write_text(MANIFEST.replace("steps:\n", "steps:\n" + text, 1))
+        with pytest.raises(ValueError):
+            Manifest.read(str(path))
+
+    def testVisitsAndGroups(self, tmp_path):
+        """A step with both visits and groups uses both for every camera"""
+        path = tmp_path / "manifest.yaml"
+        text = "  fp:\n    visits: 1\n    groups: [{bright: [10, 11], dark: 12}]\n"
+        path.write_text(MANIFEST.replace("steps:\n", "steps:\n" + text, 1))
+        manifest = Manifest.read(str(path))
+        assert manifest.visits("fp", "b1") == [1, 10, 11, 12]
+        assert "visit IN (1, 10, 11, 12)" in manifest.where("fp")
+        assert len(manifest.rawFiles("fp")) == 8
+
+    def testCli(self, cvManifest, capsys):
+        assert main([cvManifest.path, "visits", "imagePsf", "--camera", "r1"]) == 0
+        assert capsys.readouterr().out.strip() == "7"

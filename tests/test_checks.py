@@ -55,6 +55,10 @@ steps:
     visits: "3..4"
   bootstrap:
     visits: [5, 6]
+  imagePsf:
+    cameraVisits:
+      b1: [7, 11]
+      r1: [7]
   detectorMap:
     visits: [10, 11]
   fiberProfiles:
@@ -327,6 +331,26 @@ def lineRow(visit, arm, spectrograph, value=0.1, science=True):
     )
 
 
+class FakePsf:
+    """Stand-in for `lsst.afw.detection.Psf`, with a size"""
+
+    def __init__(self, size=1.23):
+        self.size = size
+
+    def getAveragePosition(self):
+        return (2048.0, 2048.0)
+
+    def computeShape(self, position):
+        return SimpleNamespace(getDeterminantRadius=lambda: self.size)
+
+
+def traceCorrectionMetadata(median=0.02, rms=0.03):
+    return {
+        "measureCentroids:centroidTraces": dict(psfCorrectionMedian=median, psfCorrectionRms=rms),
+        "quantum": quantum(),
+    }
+
+
 def stepRun(step):
     return f"{RERUN}/{step}/{TIMESTAMP}"
 
@@ -337,10 +361,20 @@ class World:
     def __init__(self):
         butler = self.butler = FakeButler()
         butler.addRun("PFS/raw/pfsConfig")
-        for visit in (1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14) + SCIENCE_VISITS:
+        for visit in (1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14) + SCIENCE_VISITS:
             butler.put(makePfsConfig(), "pfsConfig", "PFS/raw/pfsConfig", visit=visit)
 
-        steps = ("bias", "dark", "detectorMap", "fiberProfiles", "fiberNorms", "observing", "science", "qa")
+        steps = (
+            "bias",
+            "dark",
+            "imagePsf",
+            "detectorMap",
+            "fiberProfiles",
+            "fiberNorms",
+            "observing",
+            "science",
+            "qa",
+        )
         for step in steps:
             butler.addRun(stepRun(step))
             butler.addCollection(
@@ -360,7 +394,11 @@ class World:
             butler.put(profiles, "fiberProfiles", calibRun, **cam)
             butler.put(object(), "bias", stepRun("bias"), **cam)
             butler.put(object(), "dark", stepRun("dark"), **cam)
+            butler.put(FakePsf(), "imagePsf", calibRun, **cam)
+            butler.put(FakePsf(), "imagePsf_candidate", stepRun("imagePsf"), **cam)
             butler.put(fitMetadata(), "fitDetectorMap_metadata", stepRun("detectorMap"), **cam)
+            correction = traceCorrectionMetadata()
+            butler.put(correction, "measureCentroids_metadata", stepRun("detectorMap"), visit=10, **cam)
             butler.put(object(), "detectorMap_candidate", stepRun("detectorMap"), **cam)
             lines = SimpleNamespace(fiberId=np.repeat(FIBER_ID[:21], 5), status=np.full(105, 0x20))
             butler.put(lines, "detectorMapLines", stepRun("detectorMap"), **cam)
@@ -977,3 +1015,24 @@ def testSelectIlluminatedMasked():
     )
     np.testing.assert_array_equal(selectIlluminated(pfsConfig), [True, False, False, True])
     np.testing.assert_array_equal(selectIlluminated(pfsConfig, includeMasked=True), [True, False, True, True])
+
+
+def testImagePsf(manifest, world):
+    """The imagePsf size and the trace correction are checked"""
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.imagePsf")
+    assert statusOf(results, "calibQuality.imagePsf.b1.size") == Status.PASS
+    assert statusOf(results, "calibQuality.imagePsf.r1.traceCorrection") == Status.PASS
+    world.replace(FakePsf(1.5), "imagePsf", arm="r")
+    world.replace({"quantum": quantum()}, "measureCentroids_metadata", arm="b")
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.imagePsf")
+    assert statusOf(results, "calibQuality.imagePsf.r1.size") == Status.WARN
+    assert statusOf(results, "calibQuality.imagePsf.b1.traceCorrection") == Status.FAIL
+    assert statusOf(results, "calibQuality.imagePsf.r1.traceCorrection") == Status.PASS
+
+
+def testImagePsfCompleteness(manifest, world):
+    """A missing imagePsf is a failure"""
+    world.butler.remove("imagePsf", arm="b")
+    results = runChecks(makeContext(manifest, world.butler), tiers=["completeness"])
+    assert statusOf(results, "completeness.calibs.imagePsf") == Status.FAIL
+    assert statusOf(results, "completeness.products.imagePsf.imagePsf_candidate") == Status.PASS

@@ -346,6 +346,7 @@ class Manifest:
         self.steps: dict[str, dict[str, Any]] = {}
         self._visits: dict[str, list[int]] = {}
         self._groups: dict[str, list[dict[str, list[int]]]] = {}
+        self._cameraVisits: dict[str, dict[str, list[int]]] = {}
         for step, contents in steps.items():
             if contents is None:
                 contents = {}
@@ -386,6 +387,24 @@ class Manifest:
             except ValueError as exc:
                 raise ValueError(f"{prefix}.visits: {exc}") from exc
 
+        cameraVisits: dict[str, list[int]] = {}
+        if "cameraVisits" in contents:
+            mapping = contents["cameraVisits"]
+            if not isinstance(mapping, dict) or not mapping:
+                raise ValueError(f"{prefix}.cameraVisits must be a non-empty mapping; got {mapping!r}")
+            for camera, spec in mapping.items():
+                if camera not in stepCameras:
+                    raise ValueError(f"{prefix}.cameraVisits has camera {camera!r} not in step cameras")
+                try:
+                    cameraVisits[camera] = parseVisits(spec)
+                except ValueError as exc:
+                    raise ValueError(f"{prefix}.cameraVisits.{camera}: {exc}") from exc
+            if "groups" in contents:
+                raise ValueError(f"{prefix}: cameraVisits can't be used with groups")
+            missing = [camera for camera in stepCameras if camera not in cameraVisits]
+            if missing and "visits" not in contents:
+                raise ValueError(f"{prefix}: cameras {missing} have no cameraVisits and there are no visits")
+
         groups: list[dict[str, list[int]]] = []
         if "groups" in contents:
             groupList = contents["groups"]
@@ -424,6 +443,13 @@ class Manifest:
         if "pipeline" in contents and not isinstance(contents["pipeline"], str):
             raise ValueError(f"{prefix}.pipeline must be a string; got {contents['pipeline']!r}")
 
+        # Visits for each camera: those of cameraVisits, or else those of visits and groups
+        baseVisits = sorted(visits)
+        self._cameraVisits[step] = {
+            camera: cameraVisits.get(camera, baseVisits) for camera in stepCameras
+        }
+        for cameraList in cameraVisits.values():
+            visits.update(cameraList)
         self._visits[step] = sorted(visits)
         self._groups[step] = groups
 
@@ -464,13 +490,16 @@ class Manifest:
         """
         return list(self._checkStep(step).get("cameras", self.cameras))
 
-    def visits(self, step: str) -> list[int]:
+    def visits(self, step: str, camera: str | None = None) -> list[int]:
         """Return the visits for a step
 
         Parameters
         ----------
         step : `str`
             Name of step.
+        camera : `str`, optional
+            Camera for which to return the visits (default: all cameras of
+            the step). This matters only if the step has ``cameraVisits``.
 
         Returns
         -------
@@ -479,6 +508,9 @@ class Manifest:
             this includes all bright and dark visits.
         """
         self._checkStep(step)
+        if camera is not None:
+            self._selectCameras(step, camera)
+            return list(self._cameraVisits[step][camera])
         return list(self._visits[step])
 
     def profileGroups(self, step: str = "fiberProfiles") -> list[dict[str, list[int]]]:
@@ -559,10 +591,22 @@ class Manifest:
         if not visits:
             raise ValueError(f"Step {step!r} has no visits")
         cameras = self._selectCameras(step, camera)
-        visitList = ", ".join(str(visit) for visit in visits)
-        return f"instrument = '{self.instrumentName}' AND visit IN ({visitList}) AND " + self.cameraWhere(
-            cameras
-        )
+
+        # Group the cameras by their visits
+        byVisits: dict[tuple[int, ...], list[str]] = {}
+        for cc in cameras:
+            byVisits.setdefault(tuple(self._cameraVisits[step][cc]), []).append(cc)
+        terms = []
+        for visitTuple, cameraList in byVisits.items():
+            if not visitTuple:
+                continue
+            visitList = ", ".join(str(visit) for visit in visitTuple)
+            terms.append(f"visit IN ({visitList}) AND " + self.cameraWhere(cameraList))
+        if not terms:
+            raise ValueError(f"Step {step!r} has no visits for cameras {cameras}")
+        if len(terms) == 1:
+            return f"instrument = '{self.instrumentName}' AND " + terms[0]
+        return f"instrument = '{self.instrumentName}' AND (" + " OR ".join(f"({tt})" for tt in terms) + ")"
 
     def _selectCameras(self, step: str, camera: str | None) -> list[str]:
         """Return the cameras for a step, optionally restricted to one
@@ -741,9 +785,8 @@ class Manifest:
         """
         paths: set[str] = set()
         for ss in self._iterSteps(step):
-            cameras = self.stepCameras(ss)
-            for visit in self._visits[ss]:
-                paths.update(self.rawFile(visit, camera) for camera in cameras)
+            for camera, visits in self._cameraVisits[ss].items():
+                paths.update(self.rawFile(visit, camera) for visit in visits)
         return sorted(paths)
 
     def pfsConfigFiles(self, visit: int) -> list[str]:
@@ -860,6 +903,7 @@ def makeParser() -> argparse.ArgumentParser:
 
     cmd = sub.add_parser("visits", help="Visits for a step (space-separated)")
     cmd.add_argument("step", help="Step")
+    cmd.add_argument("--camera", help="Visits for a single camera")
 
     cmd = sub.add_parser("where", help="Butler WHERE clause for a step")
     cmd.add_argument("step", help="Step")
@@ -911,7 +955,7 @@ def run(manifest: Manifest, args: argparse.Namespace) -> tuple[list[str], int]:
         cameras = manifest.cameras if args.step is None else manifest.stepCameras(args.step)
         return [" ".join(cameras)], 0
     if command == "visits":
-        return [" ".join(str(visit) for visit in manifest.visits(args.step))], 0
+        return [" ".join(str(visit) for visit in manifest.visits(args.step, args.camera))], 0
     if command == "where":
         return [manifest.where(args.step, args.camera)], 0
     if command == "cameraWhere":

@@ -16,7 +16,7 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from .core import Context, Result, Status, Threshold, isFinite, register
+from .core import Context, Result, Status, Threshold, isFinite, register, worstStatus
 from .spectra import selectIlluminated, selectTargets
 
 __all__ = ("KMS_PER_PIX", "getMetadataValue")
@@ -43,6 +43,9 @@ THRESHOLDS = {
     "adjustSoftenY": Threshold(warn=0.05, fail=0.15, unit="pix"),
     "fiberProfilesFraction": Threshold(warn=0.99, fail=0.95, higherIsWorse=False),
     "fiberNormsFiniteFraction": Threshold(warn=0.99, fail=0.95, higherIsWorse=False),
+    "imagePsfSizeHigh": Threshold(warn=1.4, fail=2.0, unit="pix"),
+    "imagePsfSizeLow": Threshold(warn=1.1, fail=0.8, higherIsWorse=False, unit="pix"),
+    "tracePsfCorrectionRms": Threshold(warn=0.1, fail=0.3, unit="pix"),
 }
 """Thresholds for calibration quality. INITIAL VALUES, to be tuned."""
 
@@ -51,6 +54,10 @@ FIT_DETECTORMAP_SECTION = "fitDetectorMap:fitDetectorMap"
 
 ADJUST_DETECTORMAP_SECTION = "reduceExposure:adjustDetectorMap"
 """Section of ``reduceExposure_metadata`` with the adjustment statistics"""
+
+TRACE_CORRECTION_SECTION = "measureCentroids:centroidTraces"
+"""Section of ``measureCentroids_metadata`` with the correction of the trace
+centroids using the imagePsf (``psfCorrectionMedian``, ``psfCorrectionRms``)"""
 
 DETECTORMAP_USED = 0x20
 """``ReferenceLineStatus.DETECTORMAP_USED``; used if drp_stella can't be
@@ -313,4 +320,91 @@ def checkFiberNorms(context: Context) -> Iterator[Result]:
                 fraction, f"fiberNorms {arm}: illuminated fibers with mostly finite, positive norms; fraction"
             ),
             name=arm,
+        )
+
+
+def psfSize(psf: Any) -> float:
+    """Return the size of a PSF at its average position
+
+    Parameters
+    ----------
+    psf : `lsst.afw.detection.Psf`
+        PSF model.
+
+    Returns
+    -------
+    size : `float`
+        Determinant radius (pixels), or NaN if it can't be calculated.
+    """
+    try:
+        return float(psf.computeShape(psf.getAveragePosition()).getDeterminantRadius())
+    except Exception:
+        return float("nan")
+
+
+@register("calibQuality", "imagePsf")
+def checkImagePsf(context: Context) -> Iterator[Result]:
+    """Check the imagePsf, and that it corrected the detectorMap's traces
+
+    The size of the PSF (determinant radius) is expected to be about
+    1.2--1.26 pix. The detectorMap fit corrects the trace centroids to the
+    frame of the line centroids using the imagePsf; if no imagePsf is found,
+    the traces are silently left uncorrected, so we look for the record of
+    the correction in the ``measureCentroids`` metadata.
+    """
+    if not context.hasStep("imagePsf"):
+        yield Result(Status.SKIP, "No imagePsf step in manifest")
+        return
+    for camera in context.stepCameras("imagePsf"):
+        arm, spectrograph = camera[0], int(camera[1:])
+        refs = context.query("imagePsf", context.calib, findFirst=False, arm=arm, spectrograph=spectrograph)
+        if not refs:
+            yield Result(Status.FAIL, f"No imagePsf certified for {camera}", name=f"{camera}.size")
+        else:
+            size = psfSize(context.get(refs[0]))
+            context.addMetric(f"calibQuality.imagePsf.{camera}.size", size)
+            high = context.threshold("imagePsfSizeHigh", THRESHOLDS["imagePsfSizeHigh"])
+            low = context.threshold("imagePsfSizeLow", THRESHOLDS["imagePsfSizeLow"])
+            yield Result(
+                worstStatus([high.status(size), low.status(size)]),
+                f"imagePsf {camera} size (determinant radius) = {size:.3g} pix "
+                f"(warn outside {low.warn}-{high.warn}, fail outside {low.fail}-{high.fail})",
+                name=f"{camera}.size",
+            )
+
+        if not context.hasStep("detectorMap") or camera not in context.stepCameras("detectorMap"):
+            continue
+        name = f"{camera}.traceCorrection"
+        metaRefs = context.queryStep(
+            "measureCentroids_metadata", "detectorMap", arm=arm, spectrograph=spectrograph
+        )
+        medians = []
+        rms = []
+        for ref in metaRefs:
+            metadata = context.get(ref)
+            median = getMetadataValue(metadata, TRACE_CORRECTION_SECTION, "psfCorrectionMedian")
+            if isFinite(median):
+                medians.append(median)
+                rms.append(getMetadataValue(metadata, TRACE_CORRECTION_SECTION, "psfCorrectionRms"))
+        if not medians:
+            yield Result(
+                Status.FAIL,
+                f"detectorMap {camera}: trace centroids weren't corrected using the imagePsf "
+                f"(no psfCorrectionMedian in {len(metaRefs)} measureCentroids_metadata)",
+                name=name,
+            )
+            continue
+        median = float(np.median(medians))
+        worstRms = float(np.nanmax(rms)) if np.any(np.isfinite(rms)) else float("nan")
+        context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionMedian", median)
+        context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionRms", worstRms)
+        threshold = context.threshold("tracePsfCorrectionRms", THRESHOLDS["tracePsfCorrectionRms"])
+        yield Result(
+            threshold.status(worstRms),
+            threshold.describe(
+                worstRms,
+                f"detectorMap {camera}: traces corrected using the imagePsf in {len(medians)} "
+                f"exposure(s), median correction {median:.3g} pix; correction RMS",
+            ),
+            name=name,
         )
