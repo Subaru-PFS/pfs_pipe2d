@@ -8,3 +8,4 @@ python/pfs_pipe2d.dist-info
 bin/generateChangelog.py
 bin/pfsManifest.py
 bin/pfsPipe2dChecks.py
+bin/pfsTrimFibers.py

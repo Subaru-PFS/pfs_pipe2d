@@ -39,6 +39,9 @@ GOOD_FIBER_STATUS = 1
 ENGINEERING_TARGET_TYPE = 5
 """`TargetType.ENGINEERING`"""
 
+SCIENCE_MASKED_TARGET_TYPE = 12
+"""`TargetType.SCIENCE_MASKED`"""
+
 
 def selectTargets(
     pfsConfig: Any, spectrographs: Iterable[int] | None = None, targetTypes: Sequence[int] = TARGET_TYPES
@@ -66,7 +69,9 @@ def selectTargets(
     return select
 
 
-def selectIlluminated(pfsConfig: Any, spectrographs: Iterable[int] | None = None) -> np.ndarray:
+def selectIlluminated(
+    pfsConfig: Any, spectrographs: Iterable[int] | None = None, includeMasked: bool = False
+) -> np.ndarray:
     """Select good fibers that are not engineering fibers
 
     These are the fibers expected to be illuminated by a lamp through the
@@ -78,13 +83,20 @@ def selectIlluminated(pfsConfig: Any, spectrographs: Iterable[int] | None = None
         Fiber configuration.
     spectrographs : iterable of `int`, optional
         Spectrographs to select (default: all).
+    includeMasked : `bool`, optional
+        Include ``SCIENCE_MASKED`` fibers? These are illuminated, but
+        ``reduceExposure`` drops them after extraction (the integration test
+        masks fibers it doesn't process; see `pfs.pipe2d.fibers`).
 
     Returns
     -------
     select : `numpy.ndarray` of `bool`
         Boolean array indicating the selected fibers.
     """
-    select = np.asarray(pfsConfig.targetType, dtype=int) != ENGINEERING_TARGET_TYPE
+    targetType = np.asarray(pfsConfig.targetType, dtype=int)
+    select = targetType != ENGINEERING_TARGET_TYPE
+    if not includeMasked:
+        select &= targetType != SCIENCE_MASKED_TARGET_TYPE
     select &= np.asarray(pfsConfig.fiberStatus, dtype=int) == GOOD_FIBER_STATUS
     if spectrographs is not None:
         select &= np.isin(np.asarray(pfsConfig.spectrograph, dtype=int), list(spectrographs))

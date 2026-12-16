@@ -15,7 +15,7 @@ it too.
 The data are in the `drp_stella_data` package (git-lfs). They are a Run 31
 subset of b1 and r1 data, as unmodified telescope files:
 
-- `raw/sps/PFSA%06d%1d%1d.fits`: 84 raw images (42 visits x {b1, r1}).
+- `raw/sps/PFSA%06d%1d%1d.fits`: 52 raw images (26 visits x {b1, r1}).
 - `raw/pfsConfig/pfsConfig-0x%016x-%06d.fits`: one per visit.
 - `manifest.yaml`: describes what each visit is for (see below).
 - `checks/baseline.json`: regression baseline for the checks.
@@ -29,9 +29,36 @@ Visit roles (from `manifest.yaml`):
 | dark | 152348..152350 | darks |
 | bootstrap | 152439, 152445 | IIS Ne arc + IIS quartz (engineering fibers) |
 | detectorMap | 152652, 152662, 152665, 152668, 152671, 152675 | quartz trace + one arc per lamp (Ar, Xe, Kr, HgCd, Ne) |
-| fiberProfiles | 4 MOD4 groups, e.g. 153013..153019:2 + darks 153005..153006 | 4 slit dithers + 2 darks per group |
+| fiberProfiles | 2 of the 4 MOD4 groups: 153013..153017:2 + darks 153005..153006; 153645..153649:2 + darks 153637..153638 | 3 slit dithers (home, -0.2 pix, +0.2 pix) + 2 darks per group |
 | fiberNorms | 152652 | quartz |
-| science | 155085, 155086, 155088, 155089 | specz_cos, one pfsDesign, combined into `pfsCoadd` |
+| science | 155085, 155086 | specz_cos, one pfsDesign, combined into `pfsCoadd` |
+
+### Fibers processed
+
+To save time, only some of the fibers are processed beyond extraction.
+In the `ingest` step, `pfsTrimFibers.py` writes copies of the pfsConfigs of the
+`observing` and `science` visits (into `PREFIX/pfsConfig`, which is what gets
+ingested) with unwanted fibers set to `targetType=SCIENCE_MASKED`.
+`reduceExposure` extracts those fibers (so they're modeled when extracting
+their neighbours) and then drops them from the `pfsArm`, so nothing downstream
+sees them. The fibers masked are:
+
+- fibers without a fiberProfile: the two profile groups cover about half of the
+  fibers, so the other half can't be extracted; and
+- all but a fraction (`fibers.scienceFraction` in the manifest, or `-f`) of the
+  SCIENCE fibers, chosen by `catId,objId` so the same targets are kept in every
+  visit.
+
+SKY and FLUXSTD fibers with profiles are always kept; the test fails in the
+`ingest` step if fewer than `fibers.minSky`/`fibers.minFluxStd` remain. With
+the defaults, each science visit keeps 52 SCIENCE, 46 SKY and 18 FLUXSTD
+fibers on SM1. The detectorMap is still fit using all fibers.
+
+The fibers without profiles are lit in the quartz and science exposures, but
+not modeled, so a little of their light leaks into their neighbours'
+extraction, and the scattered-light model misses their light: the extracted
+spectra are a little worse than in production. That is the price of a fast
+test.
 
 
 ## Steps
@@ -95,12 +122,16 @@ pfs_integration_test.sh -G -j 4 /path/to/PREFIX
 # Use a different manifest
 pfs_integration_test.sh -G -m /path/to/manifest.yaml -j 4 /path/to/PREFIX
 
+# Process all the SCIENCE fibers (that have profiles)
+pfs_integration_test.sh -G -f 1 -j 4 /path/to/PREFIX
+
 # Process everything but don't run the checks
 pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
 ```
 
 Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
-`-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-s STEPS`, `-T`.
+`-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-f FRACTION`
+(fraction of SCIENCE fibers to process), `-s STEPS`, `-T`.
 
 A failure of `measureFiberProfiles`, `qa` or `export` doesn't stop the run, but
 makes the exit status nonzero (and the checks report the failed step).
@@ -169,14 +200,19 @@ steps:
     config: ["bootstrap:targetType=[ENGINEERING]", ...]  # applied to the step's pipetask runs
     cameraConfig: {b1: ["bootstrap:spectralOffset=-10"], r1: ["bootstrap:spectralOffset=-5"]}
   fiberProfiles:
-    groups: [{bright: "153013..153019:2", dark: "153005..153006"}, ...]
+    groups: [{bright: "153013..153017:2", dark: "153005..153006"}, ...]
   observing:
     visits: [152652, 155085]
     config: ["reduceExposure:doApplySkyNorms=False"]
   science:
-    visits: [155085, 155086, 155088, 155089]
+    visits: [155085, 155086]
     config: ["reduceExposure:doApplySkyNorms=False"]
   ...
+fibers:                       # fibers processed beyond extraction (see above)
+  steps: [observing, science] # visits whose pfsConfigs are modified
+  scienceFraction: 0.25
+  minSky: 20
+  minFluxStd: 10
 checks:
   maxWallTime: 1200           # seconds; exceeding it is a WARN
   baseline: checks/baseline.json
@@ -213,7 +249,7 @@ tiers:
 |---|---|
 | `completeness` | Every calib certified; every product each step should write, per camera/visit; fiber/target coverage of pfsMerged, pfsCalibrated, pfsCoadd |
 | `sanity` | Pixel checks on pfsMerged, pfsArm, pfsCalibrated, pfsCoadd (unmasked fraction over b+r, finite positive variance, sky, LSF); flux standards fitted by fitFluxReference |
-| `calibQuality` | detectorMap fit (reserved RMS, chi^2, lines, fibers used); science detectorMap adjustment; fiberProfiles coverage; fiberNorms |
+| `calibQuality` | detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening); fiberProfiles coverage; fiberNorms |
 | `drpQa` | drp_qa's own `gate` per image; `reductionStats`; fiberProfilesQa wing excess (WARN at most). SKIP if drp_qa isn't set up |
 | `performance` | Step status and wall time from `timings.tsv` (total over `maxWallTime` is a WARN); per-task CPU and max RSS |
 | `regression` | Metrics against `checks/baseline.json` |

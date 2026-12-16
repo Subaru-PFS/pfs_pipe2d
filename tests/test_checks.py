@@ -965,3 +965,15 @@ def testManifestEmptyBaseline(manifest, world, tmp_path):
     assert [result.status for result in results] == [Status.SKIP]
     assert "calibration mode" in results[0].message
 
+
+def testSelectIlluminatedMasked():
+    """SCIENCE_MASKED fibers are illuminated but not processed"""
+    from pfs.pipe2d.checks.spectra import selectIlluminated
+
+    pfsConfig = SimpleNamespace(
+        targetType=np.array([1, 5, 12, 4]),
+        fiberStatus=np.array([1, 1, 1, 1]),
+        spectrograph=np.array([1, 1, 1, 1]),
+    )
+    np.testing.assert_array_equal(selectIlluminated(pfsConfig), [True, False, False, True])
+    np.testing.assert_array_equal(selectIlluminated(pfsConfig, includeMasked=True), [True, False, True, True])

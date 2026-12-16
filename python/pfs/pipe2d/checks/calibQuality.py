@@ -178,7 +178,8 @@ def _fiberFraction(context: Context, camera: str) -> Result:
     used = (np.asarray(lines.status) & _detectorMapUsedBit()) != 0
     fiberIds = set(int(ff) for ff in np.unique(np.asarray(lines.fiberId)[used]))
     pfsConfig = context.pfsConfig(context.visits("detectorMap")[0])
-    select = selectIlluminated(pfsConfig, [spectrograph])
+    # fitDetectorMap uses all lit fibers, including those masked for later processing
+    select = selectIlluminated(pfsConfig, [spectrograph], includeMasked=True)
     wanted = set(int(ff) for ff in np.asarray(pfsConfig.fiberId)[select])
     fraction = len(wanted & fiberIds) / len(wanted) if wanted else float("nan")
     context.addMetric(f"calibQuality.detectorMap.{camera}.fiberFraction", fraction)

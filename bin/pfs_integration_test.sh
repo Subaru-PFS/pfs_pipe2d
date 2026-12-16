@@ -47,7 +47,7 @@ usage() {
 Exercise the PFS 2D pipeline code on real data
 
 Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
-          [-s STEPS] [-T] PREFIX
+          [-f FRACTION] [-s STEPS] [-T] PREFIX
 
     -b BRANCH   : branch of drp_stella_data to use (default: master)
     -r RERUN    : rerun name to use (default: 'integration')
@@ -58,6 +58,8 @@ Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
                   use the package set up as \$DRP_STELLA_DATA_DIR
     -m MANIFEST : manifest describing the data
                   (default: \$DRP_STELLA_DATA_DIR/manifest.yaml)
+    -f FRACTION : fraction of SCIENCE fibers to process beyond extraction
+                  (default: the manifest's fibers.scienceFraction, or 1)
     -s STEPS    : comma-separated list of steps to run (default: all);
                   steps are always run in the standard order:
                   ${ALL_STEPS// /,}
@@ -87,7 +89,8 @@ USE_GIT=true  # Clone/update drp_stella_data from git?
 MANIFEST=  # Manifest file
 STEPS=  # Steps to run (comma-separated)
 DO_CHECKS=true  # Run the checks?
-while getopts ":b:c:d:Ghj:m:r:s:T" opt; do
+FIBER_FRACTION=  # Fraction of SCIENCE fibers to keep (default from the manifest)
+while getopts ":b:c:d:f:Ghj:m:r:s:T" opt; do
     case "${opt}" in
         b)
             BRANCH=${OPTARG}
@@ -98,6 +101,9 @@ while getopts ":b:c:d:Ghj:m:r:s:T" opt; do
             ;;
         d)
             TARGET=${OPTARG}
+            ;;
+        f)
+            FIBER_FRACTION=${OPTARG}
             ;;
         G)
             USE_GIT=false
@@ -130,6 +136,8 @@ if [[ -z "$PREFIX" || $# -ne 1 ]]; then
 fi
 
 [[ "$CORES" =~ ^[1-9][0-9]*$ ]] || die "Number of cores must be a positive integer: '$CORES'"
+[[ -z "$FIBER_FRACTION" || "$FIBER_FRACTION" =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0*)?)$ ]] ||
+    die "Fiber fraction must be in (0, 1]: '$FIBER_FRACTION'"
 [[ -n "$TARGET" && "$TARGET" != */ && "$TARGET" != *..* ]] || die "Bad repo directory name: '$TARGET'"
 # RERUN is used in collection names and globs: keep it simple
 [[ "$RERUN" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$ ]] ||
@@ -473,8 +481,12 @@ step_ingest() {
     run butler ingest-raws "$DATASTORE" "${rawFiles[@]}" --ingest-task lsst.obs.pfs.gen3.PfsRawIngestTask \
         --transfer link --fail-fast
 
+    # Write the pfsConfigs, masking the fibers we don't process (those without
+    # fiberProfiles, and some of the SCIENCE fibers): see pfs.pipe2d.fibers
+    pfsConfigDir="$PREFIX/pfsConfig"
+    run rm -rf "$pfsConfigDir"
+    run pfsTrimFibers.py "$MANIFEST" "$pfsConfigDir" ${FIBER_FRACTION:+--fraction "$FIBER_FRACTION"}
     # ingestPfsConfig.py needs explicit filenames, not quoted globs
-    pfsConfigDir=$(manifest path raw.pfsConfig)
     pfsConfigs=("$pfsConfigDir"/pfsConfig-0x*-*.fits)
     [[ -e "${pfsConfigs[0]}" ]] || die "No pfsConfig files in $pfsConfigDir"
     run ingestPfsConfig.py "$DATASTORE" "$INST" "$INST/raw/pfsConfig" "${pfsConfigs[@]}" --transfer link
