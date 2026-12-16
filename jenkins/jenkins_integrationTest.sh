@@ -27,15 +27,19 @@ die() {
 
 build_package () {
     # Build a package from git, optionally checking out a particular version
-    local repo=$1  # Repository on GitHub (without the leading "git://github.com/")
+    local repo=$1  # Repository on GitHub (without the leading "https://github.com/")
     local commit=$2  # Commit/branch to checkout
-    local repoName=$(basename $repo)
-
+    local defaultBranch=${3:-master}  # Branch to use if $commit doesn't exist
+    local doScons=${4:-true}  # Build with scons? (false for pure-python packages without SConstruct)
     local repoDir=$(basename $repo)
-    ( git clone --branch=$commit --single-branch https://github.com/$repo $repoDir || git clone --branch=master --single-branch https://github.com/$repo $repoDir )
+
+    ( git clone --branch=$commit --single-branch https://github.com/$repo $repoDir || git clone --branch=$defaultBranch --single-branch https://github.com/$repo $repoDir )
     pushd ${repoDir}
+    git log -1 --format="${repoDir}: %H %d %s"
     setup -k -r .
-    scons
+    if $doScons; then
+        scons
+    fi
     popd
 }
 
@@ -45,7 +49,7 @@ notify_on_exit () {
     # Notify originator of the result
     local flags=""
     if [[ -n $state ]]; then flags="--failed $state"; fi
-    $HERE/jenkins/jenkins_notify.py $flags --workdir $WORKDIR --username $USERNAME --description "integrationTest $BUILD_NUMBER ($BRANCH)"
+    $HERE/jenkins/jenkins_notify.py $flags --workdir $WORKDIR --username $USERNAME --description "integrationTest $BUILD_NUMBER ($BRANCH)" --summary $WORKDIR/checks/summary.md
 }
 
 ################################################################################
@@ -116,15 +120,16 @@ state="build"
 . $STACK_DIR/loadLSST.bash
 setup cp_pipe
 export SCONSFLAGS="-j $CORES"
-build_package Subaru-PFS/datamodel $BRANCH "$TAG"
-build_package Subaru-PFS/pfs_utils $BRANCH "$TAG"
-build_package Subaru-PFS/obs_pfs $BRANCH "$TAG"
-build_package Subaru-PFS/drp_pfs_data $BRANCH "$TAG"
-build_package Subaru-PFS/drp_stella $BRANCH "$TAG"
-build_package Subaru-PFS/pfs_pipe2d $BRANCH "$TAG"
+build_package Subaru-PFS/datamodel $BRANCH
+build_package Subaru-PFS/pfs_utils $BRANCH
+build_package Subaru-PFS/obs_pfs $BRANCH
+build_package Subaru-PFS/drp_pfs_data $BRANCH
+build_package Subaru-PFS/drp_stella $BRANCH
+build_package Subaru-PFS/drp_qa $BRANCH main false  # Default branch is 'main'; no SConstruct
+build_package Subaru-PFS/pfs_pipe2d $BRANCH
 setup -jr $FLUXCAL
 
 # Run the integration test
 state="test"
-pfs_integration_test.sh -b $BRANCH -c $CORES $WORKDIR
+pfs_integration_test.sh -b $BRANCH -j $CORES $WORKDIR
 state=""  # Indicates success
