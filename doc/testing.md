@@ -1,0 +1,276 @@
+# Integration test
+
+The integration test (`bin/pfs_integration_test.sh`) runs the whole 2D DRP,
+from bias to `pfsCoadd`, on a small subset of real Subaru data. It then runs
+drp_qa on the products, and finally runs pass/fail checks
+(`pfsPipe2dChecks.py`).
+
+The weekly test (`weekly/`) still uses the old simulated data. It is being
+migrated separately (to come); the manifest format below is designed to serve
+it too.
+
+
+## Data
+
+The data are in the `drp_stella_data` package (git-lfs). They are a Run 31
+subset of b1 and r1 data, as unmodified telescope files:
+
+- `raw/sps/PFSA%06d%1d%1d.fits`: 84 raw images (42 visits x {b1, r1}).
+- `raw/pfsConfig/pfsConfig-0x%016x-%06d.fits`: one per visit.
+- `manifest.yaml`: describes what each visit is for (see below).
+- `checks/baseline.json`: regression baseline for the checks.
+- `README.md`: provenance of each visit.
+
+Visit roles (from `manifest.yaml`):
+
+| Step | Visits | What |
+|---|---|---|
+| bias | 152324..152326 | biases |
+| dark | 152348..152350 | darks |
+| bootstrap | 152439, 152445 | IIS Ne arc + IIS quartz (engineering fibers) |
+| detectorMap | 152652, 152662, 152665, 152668, 152671, 152675 | quartz trace + one arc per lamp (Ar, Xe, Kr, HgCd, Ne) |
+| fiberProfiles | 4 MOD4 groups, e.g. 153013..153019:2 + darks 153005..153006 | 4 slit dithers + 2 darks per group |
+| fiberNorms | 152652 | quartz |
+| science | 155085, 155086, 155088, 155089 | specz_cos, one pfsDesign, combined into `pfsCoadd` |
+
+
+## Steps
+
+Steps run in this order. Each one can be run on its own with `-s`.
+
+| Step | What it does | Output collection |
+|---|---|---|
+| `repo` | Creates a new repo (`makePfsTestRepo.py`); **deletes any existing one** | |
+| `ingest` | Ingests raws and pfsConfigs; writes curated calibs | `PFS/raw/sps`, `PFS/raw/pfsConfig`, `PFS/calib` |
+| `flat` | Makes and ingests a fake `fiberFlat` (`makeFakeFlat.py`); certifies it | `$RERUN/fakeFlat` |
+| `bias` | `bias.yaml`; certify | `$RERUN/bias` |
+| `dark` | `dark.yaml`; certify | `$RERUN/dark` |
+| `bootstrap` | `bootstrap.yaml`, once per camera; certify `detectorMap_bootstrap` | `$RERUN/bootstrap/<camera>` |
+| `detectorMap` | `detectorMap.yaml`, starting from the bootstrap; certify `detectorMap_calib` | `$RERUN/detectorMap` |
+| `fiberProfiles` | `defineFiberProfilesInputs.py` + `fitFiberProfiles.yaml`; certify | `$RERUN/fiberProfiles` |
+| `measureFiberProfiles` | Smoke test of `measureFiberProfiles.yaml` on one bright profile exposure (output renamed `fiberProfiles_measured`, never certified) | `$RERUN/measureFiberProfiles` |
+| `fiberNorms` | `fiberNorms.yaml`; certify `fiberNorms_calib` | `$RERUN/fiberNorms` |
+| `observing` | `observing.yaml` on the manifest's `observing` visits (the quartz and the first science visit; that is also the default if the manifest has no `observing` step) | `$RERUN/observing` |
+| `science` | `defineCombination.py` + `science.yaml` (to `pfsCoadd`) | `$RERUN/science` |
+| `qa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` and `fiberProfilesQa.yaml` (skipped if drp_qa isn't set up) | `$RERUN/qa` |
+| `export` | `exportPfsProducts.py` of the science products | `$PREFIX/<DIRNAME>_export` (directory) |
+| `checks` | `pfsPipe2dChecks.py run`; its exit status is the test's | `$PREFIX/checks` |
+
+Calibs are certified into `PFS/calib` with the manifest's validity window.
+The default rerun is `integration` and the default repo directory is
+`$PREFIX/INTEGRATION`.
+
+Each step writes its log to `$PREFIX/logs/<step>.log` and appends a line
+(`STEP START END OK|FAIL|SKIP`) to `$PREFIX/timings.tsv`. At the end the script
+prints a table of step times. If a step fails, it names the step and its log,
+and gives the `-s` list to resume from there.
+
+
+## Running by hand
+
+Set up the stack, the packages under test, drp_qa and fluxmodeldata:
+
+```sh
+source /path/to/stack/loadLSST.bash
+setup pfs_pipe2d                      # or setup -jr for each package being tested:
+setup -jr /path/to/datamodel
+setup -jr /path/to/obs_pfs
+setup -jr /path/to/drp_pfs_data
+setup -jr /path/to/drp_stella
+setup -jr /path/to/drp_qa             # optional: without it the qa step and drp_qa checks SKIP
+setup -jr /path/to/pfs_pipe2d
+setup -jr /path/to/fluxmodeldata      # required (fitFluxReference), e.g. ambre-20230608-small
+```
+
+Then:
+
+```sh
+# Full run: clones drp_stella_data (branch tickets/PIPE2D-xxxx, or master) into PREFIX
+pfs_integration_test.sh -b tickets/PIPE2D-xxxx -j 4 /path/to/PREFIX
+
+# Use the drp_stella_data that is already set up (no git clone/update)
+setup -jr /path/to/drp_stella_data
+pfs_integration_test.sh -G -j 4 /path/to/PREFIX
+
+# Use a different manifest
+pfs_integration_test.sh -G -m /path/to/manifest.yaml -j 4 /path/to/PREFIX
+
+# Process everything but don't run the checks
+pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
+```
+
+Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
+`-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-s STEPS`, `-T`.
+
+A failure of `measureFiberProfiles`, `qa` or `export` doesn't stop the run, but
+makes the exit status nonzero (and the checks report the failed step).
+
+### Resuming a failed step
+
+Fix the problem, then rerun from the failed step, listing it and the steps
+after it, e.g. after a `fiberProfiles` failure:
+
+```sh
+pfs_integration_test.sh -G -j 4 -s fiberProfiles,measureFiberProfiles,fiberNorms,observing,science,qa,export,checks /path/to/PREFIX
+```
+
+Before a step runs, its own output collections (`$RERUN/<step>` and the runs
+under it) are removed. Their certified calibs go with them, so re-certifying
+doesn't conflict. If certification still conflicts (e.g., something was
+certified by hand), the step fails and prints the `butlerDecertify.py` command
+to run. Rerunning a step does not rerun the steps that depend on it; list them
+too. `defineFiberProfilesInputs.py` and `defineCombination.py` can't be redone,
+so they are skipped if their outputs already exist.
+
+You can also rerun the checks alone, without touching the repo:
+
+```sh
+pfsPipe2dChecks.py run PREFIX/INTEGRATION --manifest $DRP_STELLA_DATA_DIR/manifest.yaml \
+    --rerun integration --outdir /tmp/checks --timings PREFIX/timings.tsv
+```
+
+
+## Jenkins
+
+`jenkins/trigger_integrationTest.py BRANCH` starts a Jenkins build, which runs
+`jenkins/jenkins_integrationTest.sh`. That script:
+
+1. Clones and builds datamodel, pfs_utils, obs_pfs, drp_pfs_data, drp_stella,
+   drp_qa and pfs_pipe2d on `BRANCH`, falling back to the default branch
+   (`master`, or `main` for drp_qa). drp_qa is pure python, so it is set up
+   but not built with scons.
+2. Sets up fluxmodeldata.
+3. Runs `pfs_integration_test.sh -b BRANCH -j CORES WORKDIR`. This also clones
+   drp_stella_data on `BRANCH`, falling back to master.
+4. Notifies the user who started the build (Slack and e-mail) with the result.
+   The notification includes the first lines of `WORKDIR/checks/summary.md`
+   (overall status, counts and total wall time), when it exists.
+
+So, to test changes in several packages together, use the same ticket branch
+name in each of them.
+
+
+## Manifest
+
+`drp_stella_data/manifest.yaml` describes the data; the script and the checks
+take everything about the data from it, through `pfsManifest.py`.
+
+```yaml
+name: integration-run31
+instrument: lsst.obs.pfs.PrimeFocusSpectrograph
+instrumentName: PFS
+validity: {begin: "2026-10-15T00:00:00", end: "2026-12-01T00:00:00"}  # certification window
+cameras: [b1, r1]
+raw: {sps: raw/sps, pfsConfig: raw/pfsConfig, ramps: raw/ramps}       # relative to the manifest
+steps:
+  bias: {visits: "152324..152326"}
+  bootstrap:
+    visits: [152439, 152445]
+    config: ["bootstrap:targetType=[ENGINEERING]", ...]  # applied to the step's pipetask runs
+    cameraConfig: {b1: ["bootstrap:spectralOffset=-10"], r1: ["bootstrap:spectralOffset=-5"]}
+  fiberProfiles:
+    groups: [{bright: "153013..153019:2", dark: "153005..153006"}, ...]
+  observing:
+    visits: [152652, 155085]
+    config: ["reduceExposure:doApplySkyNorms=False"]
+  science:
+    visits: [155085, 155086, 155088, 155089]
+    config: ["reduceExposure:doApplySkyNorms=False"]
+  ...
+checks:
+  maxWallTime: 1200           # seconds; exceeding it is a WARN
+  baseline: checks/baseline.json
+  thresholds:                 # optional overrides of check thresholds
+    detectorMapRmsX: {warn: 0.1, fail: 0.3}
+```
+
+- Visits: an int, `"a..b"` (inclusive), `"a..b:s"` (step `s`), or a list of
+  these.
+- Any step may have `config` (list of `label:field=value`), `cameraConfig`
+  (appended when that camera is processed alone), `cameras` (subset of the
+  top-level cameras) and `pipeline` (alternative pipeline yaml).
+- The `observing` step is optional: without it, the fiberNorms visits plus the
+  first science visit are used, with `reduceExposure:doApplySkyNorms=False`.
+- Unknown top-level keys are allowed.
+
+Useful commands:
+
+```sh
+M=$DRP_STELLA_DATA_DIR/manifest.yaml
+pfsManifest.py $M validate           # are all raw and pfsConfig files present?
+pfsManifest.py $M visits science
+pfsManifest.py $M where detectorMap  # butler WHERE clause
+pfsManifest.py $M config bootstrap --camera b1
+```
+
+
+## Checks
+
+`pfsPipe2dChecks.py run` reads the repo (read-only) and evaluates checks in
+tiers:
+
+| Tier | What |
+|---|---|
+| `completeness` | Every calib certified; every product each step should write, per camera/visit; fiber/target coverage of pfsMerged, pfsCalibrated, pfsCoadd |
+| `sanity` | Pixel checks on pfsMerged, pfsArm, pfsCalibrated, pfsCoadd (unmasked fraction over b+r, finite positive variance, sky, LSF); flux standards fitted by fitFluxReference |
+| `calibQuality` | detectorMap fit (reserved RMS, chi^2, lines, fibers used); science detectorMap adjustment; fiberProfiles coverage; fiberNorms |
+| `drpQa` | drp_qa's own `gate` per image; `reductionStats`; fiberProfilesQa wing excess (WARN at most). SKIP if drp_qa isn't set up |
+| `performance` | Step status and wall time from `timings.tsv` (total over `maxWallTime` is a WARN); per-task CPU and max RSS |
+| `regression` | Metrics against `checks/baseline.json` |
+
+Statuses: `PASS`, `WARN`, `FAIL`, `SKIP` (couldn't be evaluated). The exit
+status is 1 if anything FAILs. `pfsPipe2dChecks.py list` lists the checks;
+`--tiers` and `--checks GLOB` select some of them.
+
+Outputs in `$PREFIX/checks`:
+
+- `summary.md`: overall status and counts, the non-PASS results, headline
+  metrics. Start here.
+- `results.json`: every result, with its message (and traceback, if a check
+  crashed).
+- `metrics.json`: flat `name -> value`, for regression.
+- `junit.xml`: for Jenkins.
+
+### Regression baseline and calibration mode
+
+`checks/baseline.json` in drp_stella_data holds a value and a tolerance for
+each metric (`rel` or `abs`, and `direction`: `lower`, `higher` or `both` is
+better). Worse than the baseline by more than the tolerance is a FAIL (a WARN
+for performance metrics, `perf.*`, or any entry with `"severity": "warn"`); better
+by more than the tolerance is a WARN, prompting an update. If the baseline is
+missing or empty, the regression checks SKIP ("calibration mode"); everything
+else is still evaluated.
+
+When a change intentionally changes the results (or to create the first
+baseline), run the test, look at the results, then:
+
+```sh
+pfsPipe2dChecks.py update-baseline --metrics PREFIX/checks/metrics.json \
+    --baseline /path/to/drp_stella_data/checks/baseline.json
+```
+
+Existing per-metric tolerances are kept; new metrics get defaults by name.
+Commit the updated `baseline.json` to drp_stella_data on the same ticket
+branch as the PR that changes the behaviour, so that Jenkins uses it.
+
+
+## Regenerating the data
+
+The raw data were collected on the Hilo server from the telescope directory
+(`/data/raw/YYYY-MM-DD/{sps,ramps,pfsConfig}`) with
+`drp_stella_data/scripts/collectRaw.sh`:
+
+```sh
+scripts/collectRaw.sh [-r /data/raw] [-c b1,r1] DESTDIR scripts/integration-visits.txt
+```
+
+`integration-visits.txt` lists `VISIT YYYY-MM-DD` (exposure date) per line.
+The script copies the raws for the given cameras, and the pfsConfig, into
+`DESTDIR/{sps,ramps,pfsConfig}`, can be resumed, and lists missing files at
+the end. To change the data:
+
+1. Edit `scripts/integration-visits.txt` and run `collectRaw.sh` into the
+   package's `raw/` directory.
+2. Update `manifest.yaml` (and the provenance table in `README.md`).
+3. Check with `pfsManifest.py manifest.yaml validate`.
+4. Run the integration test, then update the baseline as above.
