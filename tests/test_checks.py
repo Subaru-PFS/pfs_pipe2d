@@ -20,7 +20,7 @@ import pytest
 from lsst.daf.butler import CollectionType, MissingCollectionError, MissingDatasetTypeError
 
 from pfs.datamodel.masks import MaskHelper
-from pfs.pipe2d.checks import drpQa
+from pfs.pipe2d.checks import drpQa, sanity
 from pfs.pipe2d.checks.cli import main
 from pfs.pipe2d.checks.core import (
     EXPOSURE_QA_STEPS,
@@ -34,7 +34,8 @@ from pfs.pipe2d.checks.core import (
 )
 from pfs.pipe2d.checks.performance import StepTiming, readTimings, selectRuns, totalWallTime
 from pfs.pipe2d.checks.regression import compareMetric, defaultTolerance, updateBaseline
-from pfs.pipe2d.checks.report import overallStatus, writeOutputs
+from pfs.pipe2d.checks.report import overallStatus, summaryText, writeOutputs
+from pfs.pipe2d.checks.spectra import wavelengthWindow
 from pfs.pipe2d.manifest import Manifest
 
 RERUN = "test"
@@ -237,13 +238,24 @@ def makePfsConfig():
     )
 
 
-def makeMerged():
-    """Merged spectra for all fibers in spectrograph 1 (incl. engineering)"""
+def armMask(arms):
+    """Mask (NO_DATA) for wavelengths outside the ranges of the arms"""
+    return np.where(wavelengthWindow(WAVELENGTH, arms), 0, NO_DATA)
+
+
+def makeMerged(arms=None):
+    """Merged spectra for all fibers in spectrograph 1 (incl. engineering)
+
+    Wavelengths outside the ``arms`` are masked (default: beyond the r arm).
+    """
     fiberId = FIBER_ID[SPECTROGRAPH == 1]
     numFibers = len(fiberId)
     shape = (numFibers, len(WAVELENGTH))
     mask = np.zeros(shape, dtype=np.int32)
-    mask[:, WAVELENGTH > 970] = NO_DATA  # b+r only
+    if arms is None:
+        mask[:, WAVELENGTH > 970] = NO_DATA  # b+r only
+    else:
+        mask[:] = armMask(arms)
     sky = np.full(shape, 100.0)
     flux = np.full(shape, 10.0)
     flux[np.isin(fiberId, SKY_FIBERS)] = 0.5  # Sky residual
@@ -258,12 +270,18 @@ def makeMerged():
     )
 
 
-def makeTargetSpectra(fiberIds):
+def makeTargetSpectra(fiberIds, arms=None, observedArms=None):
+    """Spectra of targets
+
+    Wavelengths outside the ``arms`` are masked (default: beyond the r arm).
+    If ``observedArms`` (a list of arm strings, e.g., ``["brn"]``) is given,
+    the targets have ``observations`` with those arms.
+    """
     spectra = {}
     for fiberId in fiberIds:
         index = fiberId - 1
         target = Target(int(CAT_ID[index]), int(fiberId), int(TARGET_TYPE[index]))
-        mask = np.where(WAVELENGTH > 970, NO_DATA, 0)
+        mask = np.where(WAVELENGTH > 970, NO_DATA, 0) if arms is None else armMask(arms)
         spectra[target] = SimpleNamespace(
             wavelength=WAVELENGTH,
             flux=np.full(len(WAVELENGTH), 1.0e3),
@@ -272,6 +290,8 @@ def makeTargetSpectra(fiberIds):
             sky=np.full(len(WAVELENGTH), 50.0),
             flags=FLAGS,
         )
+        if observedArms is not None:
+            spectra[target].observations = SimpleNamespace(arm=list(observedArms))
     return spectra
 
 
@@ -385,6 +405,8 @@ def stepRun(step):
 
 class World:
     """A fake Butler populated with the products of a successful run"""
+
+    scienceVisits = SCIENCE_VISITS
 
     def __init__(self):
         butler = self.butler = FakeButler()
@@ -530,7 +552,7 @@ class World:
     def putExposureQa(self, qaStep, visit, arm, spectrograph):
         """Put the outputs of the per-exposure drp_qa tasks"""
         cam = dict(arm=arm, spectrograph=spectrograph)
-        science = visit in SCIENCE_VISITS
+        science = visit in self.scienceVisits
         run = stepRun(qaStep)
         iq = pd.DataFrame([iqRow(visit, arm, spectrograph, science)])
         self.butler.put(iq, "iqQaMetrics", run, visit=visit, **cam)
@@ -828,7 +850,7 @@ def testPerformance(manifest, world, tmp_path):
     assert statusOf(results, "performance.wallTime.total") == Status.WARN  # 1300 > 1000
     assert statusOf(results, "performance.wallTime.science") == Status.FAIL
     assert "performance.wallTime.dark" not in resultsById(results)  # Rerun succeeded
-    assert statusOf(results, "performance.wallTime.scienceQa") == Status.WARN
+    assert statusOf(results, "performance.wallTime.scienceQa") == Status.SKIP
     assert statusOf(results, "performance.tasks.science") == Status.PASS
 
 
@@ -1236,3 +1258,940 @@ def testTotalWallTime():
     }
     assert totalWallTime(timings) == 410
     assert totalWallTime({}) == 0
+
+
+def testSkippedStep(manifest, world, tmp_path):
+    """A step that skipped itself (e.g., nirCalibs without n cameras) is neither a WARN nor a FAIL"""
+    path = tmp_path / "timings.tsv"
+    path.write_text("repo\t0\t10\tOK\nnirCalibs\t10\t10\tSKIP\nbias\t10\t100\tOK\n")
+    context = makeContext(manifest, world.butler, timings=str(path))
+    results = runChecks(context, pattern="performance.wallTime")
+    assert problems(results) == []
+    assert statusOf(results, "performance.wallTime.nirCalibs") == Status.SKIP
+    assert statusOf(results, "performance.wallTime.total") == Status.PASS
+
+
+def testMaxWallTimeOverride(manifest, world, timings, tmp_path):
+    """The maximum wall time from the command line overrides the manifest"""
+    pattern = "performance.wallTime"
+    context = makeContext(manifest, world.butler, timings=timings)
+    assert context.maxWallTime == 1000  # From the manifest
+    assert statusOf(runChecks(context, pattern=pattern), "performance.wallTime.total") == Status.PASS
+    context = Context(manifest, world.butler, RERUN, calib=CALIB, timings=timings, maxWallTime=200)
+    assert context.maxWallTime == 200
+    result = resultsById(runChecks(context, pattern=pattern))["performance.wallTime.total"]
+    assert result.status == Status.WARN  # 300 > 200
+    assert "exceeds 3m20s" in result.message
+    # From the command line
+    outdir = tmp_path / "out"
+    args = ["run", str(tmp_path / "noSuchRepo"), "--manifest", manifest.path, "--rerun", RERUN]
+    args += ["--outdir", str(outdir), "--timings", timings, "--max-wall-time", "200", "-q"]
+    main(args)
+    data = json.loads((outdir / "results.json").read_text())
+    byId = {result["id"]: result for result in data["results"]}
+    assert byId["performance.wallTime.total"]["status"] == "WARN"
+
+
+def testThresholdPerArm(tmp_path, world):
+    """Thresholds can be overridden per arm"""
+    path = tmp_path / "manifest.yaml"
+    path.write_text(
+        MANIFEST + "  thresholds:\n    detectorMapRmsX: {warn: 0.001, fail: 0.01, r: {warn: 0.5}}\n"
+    )
+    manifest = Manifest.read(str(path))
+    context = makeContext(manifest, world.butler)
+    default = Threshold(warn=0.1, fail=0.3)
+    assert context.threshold("detectorMapRmsX", default) == Threshold(warn=0.001, fail=0.01)
+    assert context.threshold("detectorMapRmsX", default, arm="b") == Threshold(warn=0.001, fail=0.01)
+    assert context.threshold("detectorMapRmsX", default, arm="r") == Threshold(warn=0.5, fail=0.01)
+    assert context.threshold("detectorMapRmsY", default, arm="r") == default
+    results = runChecks(context, pattern="calibQuality.detectorMap")
+    assert statusOf(results, "calibQuality.detectorMap.b1.rmsX") == Status.FAIL  # 0.02 > 0.01
+    assert statusOf(results, "calibQuality.detectorMap.r1.rmsX") == Status.FAIL  # fail from top level
+    # Only per-arm values
+    manifest.checks["thresholds"] = {"detectorMapRmsX": {"r": {"warn": 0.001, "fail": 0.01}}}
+    results = runChecks(context, pattern="calibQuality.detectorMap")
+    assert statusOf(results, "calibQuality.detectorMap.b1.rmsX") == Status.PASS
+    assert statusOf(results, "calibQuality.detectorMap.r1.rmsX") == Status.FAIL
+
+
+@pytest.mark.parametrize(
+    "override, message",
+    [
+        ({"warm": 1.0}, "unknown keys ['warm']"),
+        ({"x": {"warn": 1.0}}, "unknown keys ['x']"),
+        ({"n": {"warn": 1.0, "bad": 2}}, "detectorMapRmsX.n has unknown keys ['bad']"),
+        ({"n": 0.5}, "detectorMapRmsX.n must be a mapping"),
+        ({"warn": "big"}, "detectorMapRmsX.warn must be a number"),
+        (0.5, "detectorMapRmsX must be a mapping"),
+    ],
+)
+def testThresholdInvalid(manifest, world, tmp_path, timings, override, message):
+    """Invalid threshold overrides give a clear error"""
+    manifest.checks["thresholds"] = {"detectorMapRmsX": override}
+    context = makeContext(manifest, world.butler)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        context.threshold("detectorMapRmsX", Threshold(warn=0.1, fail=0.3), arm="n")
+    with pytest.raises(ValueError, match=re.escape(message)):
+        context.validateThresholds()
+    # The CLI reports it as a setup failure
+    path = tmp_path / "manifest.yaml"
+    path.write_text(MANIFEST + "  thresholds:\n    detectorMapRmsX: " + json.dumps(override) + "\n")
+    outdir = tmp_path / "out"
+    args = ["run", str(tmp_path / "noSuchRepo"), "--manifest", str(path), "--rerun", RERUN]
+    assert main(args + ["--outdir", str(outdir), "--timings", timings, "-q"]) == 1
+    data = json.loads((outdir / "results.json").read_text())
+    byId = {result["id"]: result for result in data["results"]}
+    assert byId["setup.thresholds"]["status"] == "FAIL"
+    assert message in byId["setup.thresholds"]["message"]
+
+
+def testCliUpdateBaselineExclude(tmp_path, capsys):
+    """Metrics can be excluded from the baseline by glob"""
+    metrics = tmp_path / "metrics.json"
+    values = {"perf.total.wall": 100.0, "perf.step.bias.wall": 10.0, "x.rms": 0.1, "y.rms": 0.2}
+    metrics.write_text(json.dumps(values))
+    baseline = tmp_path / "baseline.json"
+    old = {"perf.step.dark.wall": {"value": 5.0, "rel": 0.5}, "y.rms": {"value": 0.3, "abs": 0.05}}
+    baseline.write_text(json.dumps({"metrics": old}))
+    args = ["update-baseline", "--metrics", str(metrics), "--baseline", str(baseline)]
+    assert main(args + ["--exclude", "perf.step.*", "--exclude", "y.*"]) == 0
+    data = json.loads(baseline.read_text())
+    assert set(data["metrics"]) == {"perf.total.wall", "x.rms"}
+    output = capsys.readouterr().out
+    assert "3 excluded by perf.step.*, y.*, 2 of them removed from the baseline" in output
+    assert "0 dropped" in output
+
+
+def testSummaryTitle():
+    """The headline names the test by the manifest's title"""
+    results = [Result(Status.PASS, "fine", tier="sanity", check="x")]
+    info = dict(name="synthetic", rerun=RERUN)
+    headline = summaryText(results, {}, info).splitlines()[0]
+    assert headline.startswith(f"PFS 2D DRP integration test (synthetic, rerun {RERUN}): ")
+    info["title"] = "weekly test"
+    assert summaryText(results, {}, info).startswith(f"PFS 2D DRP weekly test (synthetic, rerun {RERUN}): ")
+
+
+WEEKLY_MANIFEST = """
+name: weekly-synthetic
+title: weekly test
+instrument: lsst.obs.pfs.PrimeFocusSpectrograph
+instrumentName: PFS
+validity:
+  begin: "2026-10-15T00:00:00"
+  end: "2026-12-01T00:00:00"
+cameras: [b1, r1, m1, n1]
+raw:
+  sps: raw/sps
+  pfsConfig: raw/pfsConfig
+  ramps: raw/ramps
+calibs:
+  nirDark:
+    - {type: nirDark, path: nirDarks}
+  makePfsCalibs: [badRefPixels, h4Linearity]
+steps:
+  bias:
+    cameras: [b1, r1]
+    visits: "1..2"
+  dark:
+    cameras: [b1, r1]
+    visits: "3..4"
+  bootstrap:
+    visits: [5, 6]
+  imagePsf:
+    cameras: [b1, r1, m1]
+    cameraVisits:
+      b1: [7, 11]
+      r1: [7]
+      m: [15]
+  detectorMap:
+    cameraVisits:
+      b: [10, 11]
+      r: [10, 11]
+      n: [10, 11]
+      m: [16, 17]
+  fiberProfiles:
+    groups:
+      - {bright: "12..13", dark: 14, cameras: [b, r, n]}
+      - {bright: 18, cameras: [m]}
+  fiberProfilesQa:
+    cameraVisits:
+      b: [20]
+      r: [20]
+      n: [20]
+      m: [30]
+  fiberNorms:
+    cameraVisits:
+      b: [10]
+      r: [10]
+      n: [10]
+      m: [16]
+  science:
+    cameraVisits:
+      b: [20, 21, 30]
+      r: [20, 21]
+      n: [20, 21, 30]
+      m: [30]
+checks:
+  thresholds:
+    detectorMapRmsX: {n: {warn: 0.2, fail: 0.4}}
+"""
+
+WEEKLY_CAMERAS = ("b1", "r1", "m1", "n1")
+WEEKLY_SCIENCE = {"b1": (20, 21, 30), "r1": (20, 21), "m1": (30,), "n1": (20, 21, 30)}
+WEEKLY_DETECTORMAP = {"b1": (10, 11), "r1": (10, 11), "m1": (16, 17), "n1": (10, 11)}
+WEEKLY_FIBERNORMS = {"b1": (10,), "r1": (10,), "m1": (16,), "n1": (10,)}
+WEEKLY_OBSERVING = {"b1": (10, 20), "r1": (10, 20), "m1": (16,), "n1": (10, 20)}  # Default
+WEEKLY_PROFILESQA = {"b1": 20, "r1": 20, "m1": 30, "n1": 20}
+WEEKLY_IMAGEPSF = ("b1", "r1", "m1")
+
+
+class WeeklyWorld(World):
+    """A fake Butler with the products of a successful weekly-like run
+
+    Cameras have different visits: the m arm has its own detectorMap,
+    fiberNorms and science visits; visits 20 and 21 have no m data, and 30
+    no r data.
+    """
+
+    scienceVisits = (20, 21, 30)
+
+    def __init__(self):
+        butler = self.butler = FakeButler()
+        butler.addRun("PFS/raw/pfsConfig")
+        for visit in (1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 30):
+            butler.put(makePfsConfig(), "pfsConfig", "PFS/raw/pfsConfig", visit=visit)
+        steps = (
+            "bias",
+            "dark",
+            "imagePsf",
+            "detectorMap",
+            "fiberProfiles",
+            "fiberNorms",
+            "observing",
+            "science",
+            "fiberProfilesQa",
+            "detectorMapQa",
+            "fiberNormsQa",
+            "observingQa",
+            "scienceQa",
+        )
+        for step in steps:
+            butler.addRun(stepRun(step))
+            butler.addCollection(
+                f"{RERUN}/{step}", CollectionType.CHAINED, [stepRun(step), "PFS/raw/pfsConfig"]
+            )
+
+        calibRun = "PFS/calib/certified"
+        adjust = {
+            "reduceExposure": {"detectorMapAdjustment": "applied"},
+            "reduceExposure:adjustDetectorMap": dict(
+                reservedXRobustRms=0.03, reservedYRobustRms=0.02, reservedXSoften=0.01, reservedYSoften=0.01
+            ),
+        }
+        for camera in WEEKLY_CAMERAS:
+            arm, spectrograph = camera[0], int(camera[1])
+            cam = dict(arm=arm, spectrograph=spectrograph)
+            if camera in ("b1", "r1"):
+                for step in ("bias", "dark"):
+                    butler.put(object(), step, calibRun, **cam)
+                    butler.put(object(), step, stepRun(step), **cam)
+            if camera == "n1":
+                for datasetType in ("nirDark", "badRefPixels", "h4Linearity"):
+                    butler.put(object(), datasetType, calibRun, **cam)
+            for datasetType in ("fiberFlat", "detectorMap_bootstrap"):
+                butler.put(object(), datasetType, calibRun, **cam)
+            butler.put(FakeDetectorMap(), "detectorMap_calib", calibRun, **cam)
+            profiles = SimpleNamespace(fiberId=FIBER_ID[:21])
+            butler.put(profiles, "fiberProfiles", calibRun, **cam)
+            butler.put(profiles, "fiberProfiles", stepRun("fiberProfiles"), **cam)
+            if camera in WEEKLY_IMAGEPSF:
+                butler.put(FakePsf(), "imagePsf", calibRun, **cam)
+                butler.put(FakePsf(), "imagePsf_candidate", stepRun("imagePsf"), **cam)
+                correction = traceCorrectionMetadata()
+                visit = WEEKLY_DETECTORMAP[camera][0]
+                run = stepRun("detectorMap")
+                butler.put(correction, "measureCentroids_metadata", run, visit=visit, **cam)
+            rmsX = 0.15 if arm == "n" else 0.02  # Over the default warning, but within the n override
+            butler.put(fitMetadata(rmsX=rmsX), "fitDetectorMap_metadata", stepRun("detectorMap"), **cam)
+            butler.put(object(), "detectorMap_candidate", stepRun("detectorMap"), **cam)
+            lines = SimpleNamespace(fiberId=np.repeat(FIBER_ID[:21], 5), status=np.full(105, 0x20))
+            butler.put(lines, "detectorMapLines", stepRun("detectorMap"), **cam)
+            for visit in WEEKLY_DETECTORMAP[camera]:
+                butler.put(object(), "centroids", stepRun("detectorMap"), visit=visit, **cam)
+                butler.put(adjust, "reduceExposure_metadata", stepRun("detectorMapQa"), visit=visit, **cam)
+                self.putExposureQa("detectorMapQa", visit, arm, spectrograph)
+            for visit in WEEKLY_FIBERNORMS[camera]:
+                butler.put(object(), "pfsArm", stepRun("fiberNorms"), visit=visit, **cam)
+                self.putExposureQa("fiberNormsQa", visit, arm, spectrograph)
+            for visit in WEEKLY_OBSERVING[camera]:
+                butler.put(object(), "pfsArm", stepRun("observing"), visit=visit, **cam)
+                self.putExposureQa("observingQa", visit, arm, spectrograph)
+            for visit in WEEKLY_SCIENCE[camera]:
+                butler.put(makeArm(), "pfsArm", stepRun("science"), visit=visit, **cam)
+                butler.put(object(), "pfsArmLsf", stepRun("science"), visit=visit, **cam)
+                butler.put(adjust, "reduceExposure_metadata", stepRun("science"), visit=visit, **cam)
+                self.putExposureQa("scienceQa", visit, arm, spectrograph)
+            self.putFiberProfilesQa(WEEKLY_PROFILESQA[camera], arm, spectrograph)
+        for arm in "brmn":
+            norms = SimpleNamespace(fiberId=FIBER_ID.copy(), values=np.ones((len(FIBER_ID), 50)))
+            butler.put(norms, "fiberNorms_calib", calibRun, arm=arm)
+            butler.put(norms, "fiberNorms_calib", stepRun("fiberNorms"), arm=arm)
+        butler.addCollection(CALIB, CollectionType.CALIBRATION, [calibRun])
+        observingArms = {10: "brn", 16: "m", 20: "brn"}
+        for visit, arms in observingArms.items():
+            butler.put(makeMerged(arms), "pfsMerged", stepRun("observing"), visit=visit)
+        run = stepRun("science")
+        scienceArms = {20: "brn", 21: "brn", 30: "bmn"}
+        for visit, arms in scienceArms.items():
+            butler.put(makeMerged(arms), "pfsMerged", run, visit=visit)
+            butler.put({int(ff): object() for ff in FIBER_ID[:21]}, "pfsMergedLsf", run, visit=visit)
+            butler.put(SimpleNamespace(fitFlag=np.zeros(12, dtype=int)), "pfsFluxReference", run, visit=visit)
+            butler.put(object(), "fluxCal", run, visit=visit)
+            butler.put(makeTargetSpectra(GOOD_FIBERS, arms), "pfsCalibrated", run, visit=visit)
+            butler.put(object(), "pfsCalibratedLsf", run, visit=visit)
+        # Targets observed in all visits (all arms), and targets observed only in visit 30 (b, m, n)
+        coadds = {1: makeTargetSpectra(GOOD_FIBERS, "brmn", ["brn", "brn", "bmn"])}
+        coadds[2] = makeTargetSpectra(GOOD_FIBERS, "bmn", ["bmn"])
+        for objGroup, spectra in coadds.items():
+            coaddId = dict(combination="object", cat_id=1, obj_group=objGroup)
+            butler.put(spectra, "pfsCoadd", run, **coaddId)
+            butler.put(object(), "pfsCoaddLsf", run, **coaddId)
+
+
+@pytest.fixture
+def weeklyManifest(tmp_path):
+    path = tmp_path / "weekly.yaml"
+    path.write_text(WEEKLY_MANIFEST)
+    return Manifest.read(str(path))
+
+
+@pytest.fixture
+def weeklyWorld():
+    return WeeklyWorld()
+
+
+def testWeeklyVisits(weeklyManifest):
+    """Each camera has its own visits"""
+    context = makeContext(weeklyManifest, None)
+    assert context.visits("science") == [20, 21, 30]
+    assert context.visits("science", "m1") == [30]
+    assert context.visits("science", "r1") == [20, 21]
+    assert context.visits("bias", "n1") == []  # Not a camera of the step
+    assert context.visits("observing", "b1") == []  # Not in the manifest
+    for camera, visits in WEEKLY_OBSERVING.items():
+        assert context.observingVisits(camera) == list(visits)
+        assert context.stepVisits("observing", camera) == list(visits)
+    assert context.observingVisits() == [10, 16, 20]
+    assert context.visitCameras("science", 20) == ["b1", "r1", "n1"]
+    assert context.visitCameras("science", 30) == ["b1", "m1", "n1"]
+    assert context.visitCameras("observing", 16) == ["m1"]
+
+
+def testWeeklyAllPass(weeklyManifest, weeklyWorld):
+    """Every check passes on a complete, healthy weekly-like run
+
+    Nothing is expected for a camera that doesn't have a visit (e.g., m1 for
+    visit 20), or a calib for a camera that doesn't build it (e.g., the bias
+    for m1 and n1).
+    """
+    context = makeContext(weeklyManifest, weeklyWorld.butler)
+    tiers = ["completeness", "sanity", "calibQuality", "drpQa"]
+    results = runChecks(context, tiers=tiers)
+    assert problems(results) == []
+    byId = resultsById(results)
+    assert not any(".exception" in resultId for resultId in byId)
+    for name in ("bias", "dark", "imagePsf", "nirDark", "badRefPixels", "h4Linearity"):
+        assert statusOf(results, f"completeness.calibs.{name}") == Status.PASS
+    assert "b1, r1" in byId["completeness.calibs.bias"].message
+    assert "n1" in byId["completeness.calibs.nirDark"].message
+    assert statusOf(results, "completeness.products.science.pfsArm") == Status.PASS
+    assert statusOf(results, "completeness.products.observing.pfsMerged") == Status.PASS
+    assert statusOf(results, "completeness.products.fiberProfilesQa.fiberProfilesQaMetrics") == Status.PASS
+    assert statusOf(results, "sanity.pfsArm.30.m1.wavelength") == Status.PASS
+    assert statusOf(results, "sanity.pfsArm.20.r1.wavelength") == Status.PASS
+    assert statusOf(results, "drpQa.reductionStats.30.m1") == Status.PASS
+    assert "drpQa.reductionStats.20.m1" not in byId
+    assert "drpQa.reductionStats.30.r1" not in byId
+    # The n arm has its own threshold for the detectorMap x RMS (0.15 pix)
+    assert statusOf(results, "calibQuality.detectorMap.n1.rmsX") == Status.PASS
+    # The merged spectra are measured over the wavelengths of the arms with each visit
+    metrics = context.metrics
+    assert metrics["sanity.pfsMerged.30.medianGoodPixelFraction"] == 1.0
+    assert metrics["sanity.pfsCalibrated.30.medianGoodPixelFraction"] == 1.0
+    assert metrics["sanity.pfsCoadd.1.2.medianGoodPixelFraction"] == 1.0
+    assert metrics["completeness.coverage.pfsCoadd"] == 1.0
+
+
+def testWeeklyMissing(weeklyManifest, weeklyWorld):
+    """Missing per-camera products and NIR calibs are reported"""
+    weeklyWorld.butler.remove("pfsArm", visit=30, arm="m")
+    weeklyWorld.butler.remove("badRefPixels")
+    weeklyWorld.butler.remove("centroids", visit=16, arm="m")
+    weeklyWorld.butler.remove("imagePsf", arm="m")
+    weeklyWorld.butler.remove("reductionStats", visit=30, arm="m")
+    results = runChecks(makeContext(weeklyManifest, weeklyWorld.butler), tiers=["completeness"])
+    byId = resultsById(results)
+    result = byId["completeness.products.science.pfsArm"]
+    assert result.status == Status.FAIL
+    assert result.details["missing"] == ["(30, 'm1')"]
+    assert byId["completeness.products.detectorMap.centroids"].details["missing"] == ["(16, 'm1')"]
+    assert byId["completeness.products.scienceQa.reductionStats"].details["missing"] == ["(30, 'm1')"]
+    assert byId["completeness.calibs.badRefPixels"].details["missing"] == ["n1"]
+    assert byId["completeness.calibs.imagePsf"].details["missing"] == ["m1"]
+    assert statusOf(results, "completeness.calibs.nirDark") == Status.PASS
+
+
+def testWeeklyThresholds(weeklyManifest, weeklyWorld):
+    """Per-arm thresholds apply only to their arm"""
+    weeklyWorld.replace(fitMetadata(rmsX=0.15), "fitDetectorMap_metadata", arm="b")
+    results = runChecks(makeContext(weeklyManifest, weeklyWorld.butler), pattern="calibQuality.detectorMap")
+    assert statusOf(results, "calibQuality.detectorMap.b1.rmsX") == Status.WARN
+    assert statusOf(results, "calibQuality.detectorMap.n1.rmsX") == Status.PASS
+    weeklyWorld.replace(fitMetadata(rmsX=0.3), "fitDetectorMap_metadata", arm="n")
+    results = runChecks(makeContext(weeklyManifest, weeklyWorld.butler), pattern="calibQuality.detectorMap")
+    assert statusOf(results, "calibQuality.detectorMap.n1.rmsX") == Status.WARN
+
+
+def testWeeklyDefaultFiberProfilesQa(tmp_path, weeklyWorld):
+    """Without a fiberProfilesQa step, only cameras with the first science visit are measured"""
+    text = WEEKLY_MANIFEST.replace("  fiberProfilesQa:\n", "  unused:\n")
+    path = tmp_path / "weekly.yaml"
+    path.write_text(text)
+    manifest = Manifest.read(str(path))
+    weeklyWorld.butler.remove("fiberProfilesQaMetrics", arm="m")
+    results = runChecks(makeContext(manifest, weeklyWorld.butler), tiers=["completeness"])
+    assert statusOf(results, "completeness.products.fiberProfilesQa.fiberProfilesQaMetrics") == Status.PASS
+    # The cameras that aren't measured are reported (once)
+    unmeasured = [result for result in results if result.id.endswith(".unmeasured")]
+    assert len(unmeasured) == 1
+    assert unmeasured[0].id == "completeness.products.fiberProfilesQa.unmeasured"
+    assert unmeasured[0].status == Status.WARN
+    assert unmeasured[0].details["cameras"] == ["m1"]
+    assert "add a fiberProfilesQa step" in unmeasured[0].message
+    weeklyWorld.butler.remove("fiberProfilesQaMetrics", arm="n")
+    results = runChecks(makeContext(manifest, weeklyWorld.butler), tiers=["completeness"])
+    result = resultsById(results)["completeness.products.fiberProfilesQa.fiberProfilesQaMetrics"]
+    assert result.details["missing"] == ["n1"]
+
+
+def testNoNirCalibs(manifest, world):
+    """Without n cameras, no NIR calibs are expected"""
+    results = runChecks(makeContext(manifest, world.butler), pattern="completeness.calibs")
+    names = {result.name for result in results}
+    assert names == {
+        "bias",
+        "dark",
+        "fiberFlat",
+        "detectorMap_bootstrap",
+        "detectorMap_calib",
+        "fiberProfiles",
+        "fiberNorms_calib",
+        "imagePsf",
+    }
+
+
+def testWeeklyExplicitFiberProfilesQa(weeklyManifest, weeklyWorld):
+    """With a fiberProfilesQa step, no camera is reported as unmeasured"""
+    results = runChecks(makeContext(weeklyManifest, weeklyWorld.butler), tiers=["completeness"])
+    assert not any(result.id.endswith(".unmeasured") for result in results)
+
+
+@pytest.mark.parametrize(
+    "name", ["goodSpectra", "badPixels", "zeroSpectra", "skyResidual", "coverage", "fluxStandards"]
+)
+def testThresholdCrossArm(manifest, world, name):
+    """Thresholds evaluated on products combining arms reject per-arm overrides"""
+    manifest.checks["thresholds"] = {name: {"warn": 0.5, "n": {"warn": 0.2}}}
+    context = makeContext(manifest, world.butler)
+    with pytest.raises(ValueError, match=f"{name}.n: {name} is evaluated on products combining arms"):
+        context.validateThresholds()
+    # Overrides for all arms are fine
+    manifest.checks["thresholds"] = {name: {"warn": 0.5}}
+    context.validateThresholds()
+
+
+SPLIT_MANIFEST = """
+name: split-synthetic
+instrument: lsst.obs.pfs.PrimeFocusSpectrograph
+instrumentName: PFS
+validity:
+  begin: "2026-10-15T00:00:00"
+  end: "2026-12-01T00:00:00"
+cameras: [b1, n1, b2, n2]
+raw:
+  sps: raw/sps
+  pfsConfig: raw/pfsConfig
+  ramps: raw/ramps
+steps:
+  science:
+    cameraVisits:
+      b: [20, 21]
+      n1: [20, 21]
+      n2: [20]
+"""
+
+
+def testSpectrographArms(tmp_path):
+    """Merged spectra are measured over the arms of each fiber's spectrograph
+
+    Visit 21 has no n2 exposure, so the fibers of spectrograph 2 have data
+    only in the b arm, while those of spectrograph 1 have b and n.
+    """
+    path = tmp_path / "split.yaml"
+    path.write_text(SPLIT_MANIFEST)
+    manifest = Manifest.read(str(path))
+    butler = FakeButler()
+    run = stepRun("science")
+    butler.addCollection(f"{RERUN}/science", CollectionType.CHAINED, [run, "PFS/raw/pfsConfig"])
+    numFibers = len(FIBER_ID)
+    shape = (numFibers, len(WAVELENGTH))
+    for visit in (20, 21):
+        butler.put(makePfsConfig(), "pfsConfig", "PFS/raw/pfsConfig", visit=visit)
+        mask = np.tile(armMask("bn"), (numFibers, 1))
+        if visit == 21:
+            mask[SPECTROGRAPH == 2] = armMask("b")
+        merged = SimpleNamespace(
+            fiberId=FIBER_ID.copy(),
+            wavelength=np.tile(WAVELENGTH, (numFibers, 1)),
+            flux=np.full(shape, 10.0),
+            mask=mask,
+            variance=np.ones(shape),
+            sky=np.full(shape, 100.0),
+            flags=FLAGS,
+        )
+        butler.put(merged, "pfsMerged", run, visit=visit)
+        butler.put({int(ff): object() for ff in FIBER_ID}, "pfsMergedLsf", run, visit=visit)
+        selected = np.concatenate([GOOD_FIBERS, FIBER_ID[SPECTROGRAPH == 2]])
+        calibrated = makeTargetSpectra(selected, "bn")
+        for target, spectrum in calibrated.items():
+            spectrum.observations = SimpleNamespace(arm=["bn"], fiberId=np.array([target.objId]))
+            if visit == 21 and SPECTROGRAPH[target.objId - 1] == 2:
+                spectrum.mask = armMask("b")
+        butler.put(calibrated, "pfsCalibrated", run, visit=visit)
+    context = makeContext(manifest, butler)
+    results = runChecks(context, tiers=["sanity"], pattern="sanity.pfs[MC]*")
+    for product in ("pfsMerged", "pfsCalibrated"):
+        for visit in (20, 21):
+            assert statusOf(results, f"sanity.{product}.{product}.{visit}.goodPixels") == Status.PASS
+            assert context.metrics[f"sanity.{product}.{visit}.goodSpectraFraction"] == 1.0
+            assert context.metrics[f"sanity.{product}.{visit}.medianGoodPixelFraction"] == 1.0
+
+
+def testTargetStatsMixedArms(weeklyManifest, weeklyWorld):
+    """Targets observed with different arms are measured, and kept in order"""
+    fiberIds = GOOD_FIBERS[:8]
+    spectra = {}
+    for ii, fiberId in enumerate(fiberIds):
+        arms = "brn" if ii % 2 == 0 else "bmn"
+        spectra.update(makeTargetSpectra([fiberId], arms, [arms]))
+    targets = list(spectra.values())
+    targets[3].flux = np.zeros(len(WAVELENGTH))  # Observed with bmn
+    targets[4].mask = np.full(len(WAVELENGTH), NO_DATA)  # Observed with brn
+    context = makeContext(weeklyManifest, weeklyWorld.butler)
+    stats = sanity._targetStats(context, spectra)
+    expectedGood = np.ones(len(fiberIds))
+    expectedGood[4] = 0.0
+    np.testing.assert_array_equal(stats.goodFraction, expectedGood)
+    # A fully-masked spectrum has no non-zero flux either
+    np.testing.assert_array_equal(stats.fluxAllZero, np.isin(np.arange(len(fiberIds)), [3, 4]))
+
+    # In a coadd
+    weeklyWorld.replace(spectra, "pfsCoadd", obj_group=1)
+    results = runChecks(context, pattern="sanity.pfsCoadd")
+    assert context.metrics["sanity.pfsCoadd.1.1.goodSpectraFraction"] == 7 / 8
+    assert context.metrics["sanity.pfsCoadd.1.1.medianGoodPixelFraction"] == 1.0
+    assert statusOf(results, "sanity.pfsCoadd.pfsCoadd.1.1.goodPixels") == Status.FAIL  # 7/8 < 0.9
+    assert statusOf(results, "sanity.pfsCoadd.pfsCoadd.1.1.fluxAllZero") == Status.FAIL  # 2/8 > 0.01
+    assert statusOf(results, "sanity.pfsCoadd.pfsCoadd.1.2.goodPixels") == Status.PASS
+
+
+def testIntegrationSnapshot(manifest, world, timings):
+    """The result IDs and metric names for the integration test are stable
+
+    The metric names key the integration test's regression baseline, so
+    changing them needs a new baseline.
+    """
+    context = makeContext(manifest, world.butler, timings=timings)
+    results = runChecks(context)
+    assert sorted(result.id for result in results) == sorted(INTEGRATION_RESULT_IDS)
+    assert sorted(context.metrics) == sorted(INTEGRATION_METRICS)
+
+
+INTEGRATION_RESULT_IDS = """
+calibQuality.detectorMap.b1.chi2
+calibQuality.detectorMap.b1.fibers
+calibQuality.detectorMap.b1.numLines
+calibQuality.detectorMap.b1.rmsX
+calibQuality.detectorMap.b1.rmsY
+calibQuality.detectorMap.b1.softenX
+calibQuality.detectorMap.b1.softenY
+calibQuality.detectorMap.r1.chi2
+calibQuality.detectorMap.r1.fibers
+calibQuality.detectorMap.r1.numLines
+calibQuality.detectorMap.r1.rmsX
+calibQuality.detectorMap.r1.rmsY
+calibQuality.detectorMap.r1.softenX
+calibQuality.detectorMap.r1.softenY
+calibQuality.detectorMapAdjustment.20.b1.rmsX
+calibQuality.detectorMapAdjustment.20.b1.rmsY
+calibQuality.detectorMapAdjustment.20.b1.softenX
+calibQuality.detectorMapAdjustment.20.b1.softenY
+calibQuality.detectorMapAdjustment.20.r1.rmsX
+calibQuality.detectorMapAdjustment.20.r1.rmsY
+calibQuality.detectorMapAdjustment.20.r1.softenX
+calibQuality.detectorMapAdjustment.20.r1.softenY
+calibQuality.detectorMapAdjustment.21.b1.rmsX
+calibQuality.detectorMapAdjustment.21.b1.rmsY
+calibQuality.detectorMapAdjustment.21.b1.softenX
+calibQuality.detectorMapAdjustment.21.b1.softenY
+calibQuality.detectorMapAdjustment.21.r1.rmsX
+calibQuality.detectorMapAdjustment.21.r1.rmsY
+calibQuality.detectorMapAdjustment.21.r1.softenX
+calibQuality.detectorMapAdjustment.21.r1.softenY
+calibQuality.detectorMapValidation.10.b1.rmsX
+calibQuality.detectorMapValidation.10.b1.rmsY
+calibQuality.detectorMapValidation.10.b1.softenX
+calibQuality.detectorMapValidation.10.b1.softenY
+calibQuality.detectorMapValidation.10.r1.rmsX
+calibQuality.detectorMapValidation.10.r1.rmsY
+calibQuality.detectorMapValidation.10.r1.softenX
+calibQuality.detectorMapValidation.10.r1.softenY
+calibQuality.detectorMapValidation.11.b1.rmsX
+calibQuality.detectorMapValidation.11.b1.rmsY
+calibQuality.detectorMapValidation.11.b1.softenX
+calibQuality.detectorMapValidation.11.b1.softenY
+calibQuality.detectorMapValidation.11.r1.rmsX
+calibQuality.detectorMapValidation.11.r1.rmsY
+calibQuality.detectorMapValidation.11.r1.softenX
+calibQuality.detectorMapValidation.11.r1.softenY
+calibQuality.fiberNorms.b
+calibQuality.fiberNorms.r
+calibQuality.fiberProfiles.b1
+calibQuality.fiberProfiles.r1
+calibQuality.imagePsf.b1.size
+calibQuality.imagePsf.b1.traceCorrection
+calibQuality.imagePsf.r1.size
+calibQuality.imagePsf.r1.traceCorrection
+completeness.calibs.bias
+completeness.calibs.dark
+completeness.calibs.detectorMap_bootstrap
+completeness.calibs.detectorMap_calib
+completeness.calibs.fiberFlat
+completeness.calibs.fiberNorms_calib
+completeness.calibs.fiberProfiles
+completeness.calibs.imagePsf
+completeness.coverage.pfsCalibrated.20
+completeness.coverage.pfsCalibrated.21
+completeness.coverage.pfsCoadd
+completeness.coverage.pfsMerged.20
+completeness.coverage.pfsMerged.21
+completeness.products.bias.bias
+completeness.products.dark.dark
+completeness.products.detectorMap.centroids
+completeness.products.detectorMap.detectorMapLines
+completeness.products.detectorMap.detectorMap_candidate
+completeness.products.detectorMapQa.dmLineResidualMetrics
+completeness.products.detectorMapQa.iqQaMetrics
+completeness.products.detectorMapQa.reductionStats
+completeness.products.fiberNorms.fiberNorms_calib
+completeness.products.fiberNorms.pfsArm
+completeness.products.fiberNormsQa.dmLineResidualMetrics
+completeness.products.fiberNormsQa.iqQaMetrics
+completeness.products.fiberNormsQa.reductionStats
+completeness.products.fiberProfiles.fiberProfiles
+completeness.products.fiberProfilesQa.fiberProfilesQaFibers
+completeness.products.fiberProfilesQa.fiberProfilesQaMetrics
+completeness.products.imagePsf.imagePsf_candidate
+completeness.products.observing.pfsArm
+completeness.products.observing.pfsMerged
+completeness.products.observingQa.dmLineResidualMetrics
+completeness.products.observingQa.iqQaMetrics
+completeness.products.observingQa.reductionStats
+completeness.products.science.fluxCal
+completeness.products.science.pfsArm
+completeness.products.science.pfsArmLsf
+completeness.products.science.pfsCalibrated
+completeness.products.science.pfsCalibratedLsf
+completeness.products.science.pfsCoadd
+completeness.products.science.pfsCoaddLsf
+completeness.products.science.pfsFluxReference
+completeness.products.science.pfsMerged
+completeness.products.science.pfsMergedLsf
+completeness.products.scienceQa.dmLineResidualMetrics
+completeness.products.scienceQa.iqQaMetrics
+completeness.products.scienceQa.reductionStats
+drpQa.fiberProfiles.b1
+drpQa.fiberProfiles.r1
+drpQa.gate.detectorMapQa.10.b1
+drpQa.gate.detectorMapQa.10.r1
+drpQa.gate.detectorMapQa.11.b1
+drpQa.gate.detectorMapQa.11.r1
+drpQa.gate.fiberNormsQa.10.b1
+drpQa.gate.fiberNormsQa.10.r1
+drpQa.gate.observingQa.10.b1
+drpQa.gate.observingQa.10.r1
+drpQa.gate.observingQa.20.b1
+drpQa.gate.observingQa.20.r1
+drpQa.gate.scienceQa.20.b1
+drpQa.gate.scienceQa.20.r1
+drpQa.gate.scienceQa.21.b1
+drpQa.gate.scienceQa.21.r1
+drpQa.reductionStats.20.b1
+drpQa.reductionStats.20.r1
+drpQa.reductionStats.21.b1
+drpQa.reductionStats.21.r1
+drpQa.slitOffsets.b1
+drpQa.slitOffsets.r1
+performance.tasks.bias
+performance.tasks.dark
+performance.tasks.detectorMap
+performance.tasks.detectorMapQa
+performance.tasks.fiberNorms
+performance.tasks.fiberNormsQa
+performance.tasks.fiberProfiles
+performance.tasks.fiberProfilesQa
+performance.tasks.imagePsf
+performance.tasks.observing
+performance.tasks.observingQa
+performance.tasks.science
+performance.tasks.scienceQa
+performance.wallTime.total
+regression.baseline
+sanity.fluxCalibration.20
+sanity.fluxCalibration.21
+sanity.pfsArm.20.b1.flux
+sanity.pfsArm.20.b1.wavelength
+sanity.pfsArm.20.r1.flux
+sanity.pfsArm.20.r1.wavelength
+sanity.pfsCalibrated.pfsCalibrated.20.badFlux
+sanity.pfsCalibrated.pfsCalibrated.20.badVariance
+sanity.pfsCalibrated.pfsCalibrated.20.fluxAllZero
+sanity.pfsCalibrated.pfsCalibrated.20.goodPixels
+sanity.pfsCalibrated.pfsCalibrated.21.badFlux
+sanity.pfsCalibrated.pfsCalibrated.21.badVariance
+sanity.pfsCalibrated.pfsCalibrated.21.fluxAllZero
+sanity.pfsCalibrated.pfsCalibrated.21.goodPixels
+sanity.pfsCoadd.pfsCoadd.1.1.badFlux
+sanity.pfsCoadd.pfsCoadd.1.1.badVariance
+sanity.pfsCoadd.pfsCoadd.1.1.fluxAllZero
+sanity.pfsCoadd.pfsCoadd.1.1.goodPixels
+sanity.pfsCoadd.pfsCoadd.1.1.skyAllZero
+sanity.pfsMerged.pfsMerged.20.badFlux
+sanity.pfsMerged.pfsMerged.20.badVariance
+sanity.pfsMerged.pfsMerged.20.fluxAllZero
+sanity.pfsMerged.pfsMerged.20.goodPixels
+sanity.pfsMerged.pfsMerged.20.lsf
+sanity.pfsMerged.pfsMerged.20.skyAllZero
+sanity.pfsMerged.pfsMerged.20.skyResidual
+sanity.pfsMerged.pfsMerged.21.badFlux
+sanity.pfsMerged.pfsMerged.21.badVariance
+sanity.pfsMerged.pfsMerged.21.fluxAllZero
+sanity.pfsMerged.pfsMerged.21.goodPixels
+sanity.pfsMerged.pfsMerged.21.lsf
+sanity.pfsMerged.pfsMerged.21.skyAllZero
+sanity.pfsMerged.pfsMerged.21.skyResidual
+""".split()
+
+INTEGRATION_METRICS = """
+calibQuality.adjustment.20.b1.reservedXRobustRms
+calibQuality.adjustment.20.b1.reservedXSoften
+calibQuality.adjustment.20.b1.reservedYRobustRms
+calibQuality.adjustment.20.b1.reservedYSoften
+calibQuality.adjustment.20.r1.reservedXRobustRms
+calibQuality.adjustment.20.r1.reservedXSoften
+calibQuality.adjustment.20.r1.reservedYRobustRms
+calibQuality.adjustment.20.r1.reservedYSoften
+calibQuality.adjustment.21.b1.reservedXRobustRms
+calibQuality.adjustment.21.b1.reservedXSoften
+calibQuality.adjustment.21.b1.reservedYRobustRms
+calibQuality.adjustment.21.b1.reservedYSoften
+calibQuality.adjustment.21.r1.reservedXRobustRms
+calibQuality.adjustment.21.r1.reservedXSoften
+calibQuality.adjustment.21.r1.reservedYRobustRms
+calibQuality.adjustment.21.r1.reservedYSoften
+calibQuality.detectorMap.b1.fiberFraction
+calibQuality.detectorMap.b1.fitNumLines
+calibQuality.detectorMap.b1.reducedChi2
+calibQuality.detectorMap.b1.reservedXRobustRms
+calibQuality.detectorMap.b1.reservedXSoften
+calibQuality.detectorMap.b1.reservedYRobustRms
+calibQuality.detectorMap.b1.reservedYSoften
+calibQuality.detectorMap.r1.fiberFraction
+calibQuality.detectorMap.r1.fitNumLines
+calibQuality.detectorMap.r1.reducedChi2
+calibQuality.detectorMap.r1.reservedXRobustRms
+calibQuality.detectorMap.r1.reservedXSoften
+calibQuality.detectorMap.r1.reservedYRobustRms
+calibQuality.detectorMap.r1.reservedYSoften
+calibQuality.detectorMapValidation.10.b1.reservedXRobustRms
+calibQuality.detectorMapValidation.10.b1.reservedXSoften
+calibQuality.detectorMapValidation.10.b1.reservedYRobustRms
+calibQuality.detectorMapValidation.10.b1.reservedYSoften
+calibQuality.detectorMapValidation.10.r1.reservedXRobustRms
+calibQuality.detectorMapValidation.10.r1.reservedXSoften
+calibQuality.detectorMapValidation.10.r1.reservedYRobustRms
+calibQuality.detectorMapValidation.10.r1.reservedYSoften
+calibQuality.detectorMapValidation.11.b1.reservedXRobustRms
+calibQuality.detectorMapValidation.11.b1.reservedXSoften
+calibQuality.detectorMapValidation.11.b1.reservedYRobustRms
+calibQuality.detectorMapValidation.11.b1.reservedYSoften
+calibQuality.detectorMapValidation.11.r1.reservedXRobustRms
+calibQuality.detectorMapValidation.11.r1.reservedXSoften
+calibQuality.detectorMapValidation.11.r1.reservedYRobustRms
+calibQuality.detectorMapValidation.11.r1.reservedYSoften
+calibQuality.fiberNorms.b.goodFraction
+calibQuality.fiberNorms.b.robustScatter
+calibQuality.fiberNorms.r.goodFraction
+calibQuality.fiberNorms.r.robustScatter
+calibQuality.fiberProfiles.b1.numProfiles
+calibQuality.fiberProfiles.b1.scienceFraction
+calibQuality.fiberProfiles.r1.numProfiles
+calibQuality.fiberProfiles.r1.scienceFraction
+calibQuality.imagePsf.b1.size
+calibQuality.imagePsf.b1.traceCorrectionMedian
+calibQuality.imagePsf.b1.traceCorrectionRms
+calibQuality.imagePsf.r1.size
+calibQuality.imagePsf.r1.traceCorrectionMedian
+calibQuality.imagePsf.r1.traceCorrectionRms
+completeness.bias.bias.count
+completeness.coverage.pfsCalibrated.20
+completeness.coverage.pfsCalibrated.21
+completeness.coverage.pfsCoadd
+completeness.coverage.pfsMerged.20
+completeness.coverage.pfsMerged.21
+completeness.dark.dark.count
+completeness.detectorMap.centroids.count
+completeness.detectorMap.detectorMapLines.count
+completeness.detectorMap.detectorMap_candidate.count
+completeness.detectorMapQa.dmLineResidualMetrics.count
+completeness.detectorMapQa.iqQaMetrics.count
+completeness.detectorMapQa.reductionStats.count
+completeness.fiberNorms.fiberNorms_calib.count
+completeness.fiberNorms.pfsArm.count
+completeness.fiberNormsQa.dmLineResidualMetrics.count
+completeness.fiberNormsQa.iqQaMetrics.count
+completeness.fiberNormsQa.reductionStats.count
+completeness.fiberProfiles.fiberProfiles.count
+completeness.fiberProfilesQa.fiberProfilesQaFibers.count
+completeness.fiberProfilesQa.fiberProfilesQaMetrics.count
+completeness.imagePsf.imagePsf_candidate.count
+completeness.observing.pfsArm.count
+completeness.observing.pfsMerged.count
+completeness.observingQa.dmLineResidualMetrics.count
+completeness.observingQa.iqQaMetrics.count
+completeness.observingQa.reductionStats.count
+completeness.science.fluxCal.count
+completeness.science.pfsArm.count
+completeness.science.pfsArmLsf.count
+completeness.science.pfsCalibrated.count
+completeness.science.pfsCalibratedLsf.count
+completeness.science.pfsCoadd.count
+completeness.science.pfsCoaddLsf.count
+completeness.science.pfsFluxReference.count
+completeness.science.pfsMerged.count
+completeness.science.pfsMergedLsf.count
+completeness.scienceQa.dmLineResidualMetrics.count
+completeness.scienceQa.iqQaMetrics.count
+completeness.scienceQa.reductionStats.count
+drpQa.detectorMapQa.10.b1.calibOffset.medianDeltaX.x
+drpQa.detectorMapQa.10.b1.linesPerFiberQuartz.linesPerFiber
+drpQa.detectorMapQa.10.b1.width.medFwhm
+drpQa.detectorMapQa.10.r1.calibOffset.medianDeltaX.x
+drpQa.detectorMapQa.10.r1.linesPerFiberQuartz.linesPerFiber
+drpQa.detectorMapQa.10.r1.width.medFwhm
+drpQa.detectorMapQa.11.b1.calibOffset.medianDeltaX.x
+drpQa.detectorMapQa.11.b1.linesPerFiberQuartz.linesPerFiber
+drpQa.detectorMapQa.11.b1.width.medFwhm
+drpQa.detectorMapQa.11.r1.calibOffset.medianDeltaX.x
+drpQa.detectorMapQa.11.r1.linesPerFiberQuartz.linesPerFiber
+drpQa.detectorMapQa.11.r1.width.medFwhm
+drpQa.fiberNormsQa.10.b1.calibOffset.medianDeltaX.x
+drpQa.fiberNormsQa.10.b1.linesPerFiberQuartz.linesPerFiber
+drpQa.fiberNormsQa.10.b1.width.medFwhm
+drpQa.fiberNormsQa.10.r1.calibOffset.medianDeltaX.x
+drpQa.fiberNormsQa.10.r1.linesPerFiberQuartz.linesPerFiber
+drpQa.fiberNormsQa.10.r1.width.medFwhm
+drpQa.fiberProfiles.b1.maxWingExcess
+drpQa.fiberProfiles.b1.medProfileFwhm
+drpQa.fiberProfiles.b1.medWingFrac
+drpQa.fiberProfiles.b1.nMissing
+drpQa.fiberProfiles.b1.nProfiles
+drpQa.fiberProfiles.r1.maxWingExcess
+drpQa.fiberProfiles.r1.medProfileFwhm
+drpQa.fiberProfiles.r1.medWingFrac
+drpQa.fiberProfiles.r1.nMissing
+drpQa.fiberProfiles.r1.nProfiles
+drpQa.observingQa.10.b1.calibOffset.medianDeltaX.x
+drpQa.observingQa.10.b1.linesPerFiberQuartz.linesPerFiber
+drpQa.observingQa.10.b1.width.medFwhm
+drpQa.observingQa.10.r1.calibOffset.medianDeltaX.x
+drpQa.observingQa.10.r1.linesPerFiberQuartz.linesPerFiber
+drpQa.observingQa.10.r1.width.medFwhm
+drpQa.observingQa.20.b1.skyOffset.medianDeltaX.x
+drpQa.observingQa.20.r1.skyOffset.medianDeltaX.x
+drpQa.reductionStats.20.b1.reservedXRobustRms
+drpQa.reductionStats.20.r1.reservedXRobustRms
+drpQa.reductionStats.21.b1.reservedXRobustRms
+drpQa.reductionStats.21.r1.reservedXRobustRms
+drpQa.scienceQa.20.b1.skyOffset.medianDeltaX.x
+drpQa.scienceQa.20.r1.skyOffset.medianDeltaX.x
+drpQa.scienceQa.21.b1.skyOffset.medianDeltaX.x
+drpQa.scienceQa.21.r1.skyOffset.medianDeltaX.x
+drpQa.slitOffsets.b1.maxSpatialResid
+drpQa.slitOffsets.b1.maxSpectralResid
+drpQa.slitOffsets.b1.nSlitOffsetOutliers
+drpQa.slitOffsets.b1.spatialScale
+drpQa.slitOffsets.b1.spectralScale
+drpQa.slitOffsets.r1.maxSpatialResid
+drpQa.slitOffsets.r1.maxSpectralResid
+drpQa.slitOffsets.r1.nSlitOffsetOutliers
+drpQa.slitOffsets.r1.spatialScale
+drpQa.slitOffsets.r1.spectralScale
+perf.step.bias.wall
+perf.step.dark.wall
+perf.step.science.wall
+perf.task.bias.cpu
+perf.task.bias.maxRssMB
+perf.task.dark.cpu
+perf.task.dark.maxRssMB
+perf.task.detectorMap.cpu
+perf.task.detectorMap.maxRssMB
+perf.task.detectorMapQa.cpu
+perf.task.detectorMapQa.maxRssMB
+perf.task.fiberNorms.cpu
+perf.task.fiberNorms.maxRssMB
+perf.task.fiberNormsQa.cpu
+perf.task.fiberNormsQa.maxRssMB
+perf.task.fiberProfiles.cpu
+perf.task.fiberProfiles.maxRssMB
+perf.task.fiberProfilesQa.cpu
+perf.task.fiberProfilesQa.maxRssMB
+perf.task.imagePsf.cpu
+perf.task.imagePsf.maxRssMB
+perf.task.observing.cpu
+perf.task.observing.maxRssMB
+perf.task.observingQa.cpu
+perf.task.observingQa.maxRssMB
+perf.task.science.cpu
+perf.task.science.maxRssMB
+perf.task.scienceQa.cpu
+perf.task.scienceQa.maxRssMB
+perf.total.cpu
+perf.total.wall
+sanity.fluxCalibration.20.numFluxStdFitted
+sanity.fluxCalibration.21.numFluxStdFitted
+sanity.pfsCalibrated.20.goodSpectraFraction
+sanity.pfsCalibrated.20.medianGoodPixelFraction
+sanity.pfsCalibrated.21.goodSpectraFraction
+sanity.pfsCalibrated.21.medianGoodPixelFraction
+sanity.pfsCoadd.1.1.goodSpectraFraction
+sanity.pfsCoadd.1.1.medianGoodPixelFraction
+sanity.pfsMerged.20.goodSpectraFraction
+sanity.pfsMerged.20.medianGoodPixelFraction
+sanity.pfsMerged.20.skyResidual
+sanity.pfsMerged.21.goodSpectraFraction
+sanity.pfsMerged.21.medianGoodPixelFraction
+sanity.pfsMerged.21.skyResidual
+""".split()

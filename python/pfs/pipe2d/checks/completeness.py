@@ -9,25 +9,60 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator
 
 from . import drpQa
-from .core import EXPOSURE_QA_DATASETS, EXPOSURE_QA_STEPS, Context, Result, Status, Threshold, cameraOf, register
+from .core import (
+    EXPOSURE_QA_DATASETS,
+    EXPOSURE_QA_STEPS,
+    Context,
+    Result,
+    Status,
+    Threshold,
+    cameraOf,
+    register,
+)
 from .spectra import selectTargets, targetKeys
 
-__all__ = ("Expected", "EXPECTED", "CALIBS")
+__all__ = ("Calib", "CALIBS", "Expected", "EXPECTED")
 
-CALIBS = {
-    "bias": "camera",
-    "dark": "camera",
-    "fiberFlat": "camera",
-    "detectorMap_bootstrap": "camera",
-    "detectorMap_calib": "camera",
-    "fiberProfiles": "camera",
-    "fiberNorms_calib": "arm",
-    "imagePsf": "camera",
-}
-"""Calibrations that must be certified, and their granularity"""
 
-CALIB_STEPS = {"imagePsf": "imagePsf"}
-"""Calibrations that are only expected if the manifest has a step"""
+@dataclass(frozen=True)
+class Calib:
+    """A calibration built by the test, which must be certified
+
+    Parameters
+    ----------
+    datasetType : `str`
+        Dataset type name.
+    per : `str`
+        Granularity: ``camera`` or ``arm``.
+    step : `str`, optional
+        Step that builds the calibration: it is expected for that step's
+        cameras. If `None`, it is expected for all cameras.
+    optional : `bool`, optional
+        Is the calibration only expected if the manifest has the step?
+    """
+
+    datasetType: str
+    per: str
+    step: str | None = None
+    optional: bool = False
+
+
+CALIBS = (
+    Calib("bias", "camera", "bias"),
+    Calib("dark", "camera", "dark"),
+    Calib("fiberFlat", "camera"),
+    Calib("detectorMap_bootstrap", "camera", "bootstrap"),
+    Calib("detectorMap_calib", "camera", "detectorMap"),
+    Calib("fiberProfiles", "camera", "fiberProfiles"),
+    Calib("fiberNorms_calib", "arm", "fiberNorms"),
+    Calib("imagePsf", "camera", "imagePsf", optional=True),
+)
+"""Calibrations built by the test that must be certified
+
+The calibrations listed in the manifest's ``calibs`` section (NIR darks and
+the products of ``makePfsCalibs.py``), which the ``nirCalibs`` step
+certifies, are also expected (see `manifestCalibs`).
+"""
 
 
 @dataclass(frozen=True)
@@ -111,12 +146,62 @@ def _format(items: Iterable[Any]) -> str:
     return text
 
 
-def _expectedVisits(context: Context, expected: Expected) -> list[int]:
-    """Return the visits expected for a product"""
-    source = expected.visits or expected.step
-    if source == "observing":
-        return context.observingVisits()
-    return context.visits(source)
+def manifestCalibs(context: Context) -> list[tuple[str, list[str]]]:
+    """Return the calibrations from the manifest's ``calibs`` section
+
+    These are certified by the ``nirCalibs`` step (which is skipped if there
+    are no n cameras).
+
+    Parameters
+    ----------
+    context : `Context`
+        Context for the checks.
+
+    Returns
+    -------
+    calibs : `list` of `tuple` [`str`, `list` of `str`]
+        Dataset type and the cameras for which it is expected: each NIR dark
+        type (``nirDark``, ``nirDark_irp4``) for the cameras of its entries,
+        and each ``makePfsCalibs`` product for the n cameras.
+    """
+    nirCameras = [camera for camera in context.cameras if camera[0] == "n"]
+    if not nirCameras:
+        return []
+    byType: dict[str, set[str]] = {}
+    for entry in getattr(context.manifest, "nirDarks", []):
+        byType.setdefault(entry["type"], set()).update(entry["cameras"])
+    calibs = [
+        (datasetType, [camera for camera in nirCameras if camera in cameras])
+        for datasetType, cameras in byType.items()
+    ]
+    for product in getattr(context.manifest, "makePfsCalibs", []):
+        calibs.append((product, list(nirCameras)))
+    return calibs
+
+
+def _sourceStep(context: Context, expected: Expected) -> str:
+    """Return the step that defines the visits and cameras of a product
+
+    This is the product's own step if it is in the manifest (e.g., an
+    optional ``fiberProfilesQa`` step), else ``expected.visits`` (if set).
+    """
+    if expected.visits is None or context.hasStep(expected.step):
+        return expected.step
+    return expected.visits
+
+
+def _expectedCameras(context: Context, expected: Expected, source: str) -> list[str]:
+    """Return the cameras for which a product is expected
+
+    Without a ``fiberProfilesQa`` step in the manifest, the script measures
+    the fiberProfiles with the first science visit, so only the cameras that
+    have that visit have data.
+    """
+    cameras = context.stepCameras(source)
+    if expected.step == "fiberProfilesQa" and source != expected.step and context.hasStep("science"):
+        first = context.visits("science")[:1]
+        cameras = [camera for camera in cameras if set(first) & set(context.visits("science", camera))]
+    return cameras
 
 
 def _keyOf(dataId: Any, per: str) -> Any:
@@ -138,14 +223,17 @@ def checkCalibs(context: Context) -> Iterator[Result]:
     if not context.collectionExists(context.calib):
         yield Result(Status.FAIL, f"Calibration collection {context.calib} not found")
         return
-    for datasetType, per in CALIBS.items():
-        step = CALIB_STEPS.get(datasetType)
-        if step is not None and not context.hasStep(step):
-            yield Result(Status.SKIP, f"Step {step!r} is not in the manifest", name=datasetType)
+    calibs: list[tuple[str, str, list[str]]] = []
+    for calib in CALIBS:
+        if calib.optional and not context.hasStep(calib.step):
+            yield Result(Status.SKIP, f"Step {calib.step!r} is not in the manifest", name=calib.datasetType)
             continue
+        cameras = context.stepCameras(calib.step) if calib.step is not None else context.cameras
+        calibs.append((calib.datasetType, calib.per, cameras))
+    calibs += [(datasetType, "camera", cameras) for datasetType, cameras in manifestCalibs(context)]
+    for datasetType, per, cameras in calibs:
         refs = context.query(datasetType, context.calib, findFirst=False)
         found = {_keyOf(ref.dataId, per) for ref in refs}
-        cameras = context.stepCameras(step) if step is not None else context.cameras
         expected = set(cameras if per == "camera" else (camera[0] for camera in cameras))
         missing = expected - found
         if missing:
@@ -168,10 +256,11 @@ def checkProducts(context: Context) -> Iterator[Result]:
     """
     missingSteps: set[str] = set()
     drpQaUnavailable: str | None = None  # Reason drp_qa is unavailable ("" if available)
+    reportedUnmeasured = False
     for expected in EXPECTED:
         name = f"{expected.step}.{expected.datasetType}"
-        source = expected.visits or expected.step
-        if source != "observing" and not context.hasStep(source):
+        source = _sourceStep(context, expected)
+        if not context.stepRan(source):
             yield Result(Status.SKIP, f"Step {source!r} is not in the manifest", name=name)
             continue
         isQa = expected.step.endswith("Qa")
@@ -193,9 +282,23 @@ def checkProducts(context: Context) -> Iterator[Result]:
             continue
 
         constraints: dict[str, Any] = {}
-        cameras = context.stepCameras(expected.visits or expected.step)
+        cameras = _expectedCameras(context, expected, source)
+        unmeasured = [camera for camera in context.stepCameras(source) if camera not in cameras]
+        if unmeasured and not reportedUnmeasured:
+            # Without a fiberProfilesQa step, cameras without the first science visit aren't measured
+            reportedUnmeasured = True
+            yield Result(
+                Status.WARN,
+                f"{expected.step} not run for {_format(unmeasured)}: they don't have the first science "
+                f"visit; add a {expected.step} step to the manifest",
+                name=f"{expected.step}.unmeasured",
+                details=dict(cameras=unmeasured),
+            )
+        # Each camera may have different visits (e.g., cameraVisits); a visit is expected for a
+        # product merged over cameras (per visit) if any camera has it.
+        visitCameras = {(visit, camera) for camera in cameras for visit in context.stepVisits(source, camera)}
         if expected.per in ("visit", "visitCamera"):
-            visits = _expectedVisits(context, expected)
+            visits = sorted({visit for visit, _ in visitCameras})
             if not visits:
                 yield Result(Status.SKIP, "No visits expected", name=name)
                 continue
@@ -209,15 +312,7 @@ def checkProducts(context: Context) -> Iterator[Result]:
         elif expected.per == "visit":
             want = set(constraints["visit"])
         elif expected.per == "visitCamera":
-            source = expected.visits or expected.step
-            if source == "observing":
-                want = {(visit, camera) for visit in constraints["visit"] for camera in cameras}
-            else:  # The manifest may have different visits for each camera (cameraVisits)
-                want = {
-                    (visit, camera)
-                    for camera in cameras
-                    for visit in context.manifest.visits(source, camera)
-                }
+            want = visitCameras
         else:
             want = {"any"}
         missing = want - found
@@ -261,7 +356,8 @@ def checkCoverage(context: Context) -> Iterator[Result]:
     allTargets: set[tuple[int, int]] = set()
     for visit in visits:
         pfsConfig = context.pfsConfig(visit)
-        select = selectTargets(pfsConfig, context.spectrographs)
+        spectrographs = sorted({int(camera[1:]) for camera in context.visitCameras("science", visit)})
+        select = selectTargets(pfsConfig, spectrographs)
         fiberIds = set(int(ff) for ff in pfsConfig.fiberId[select])
         targets = targetKeys(pfsConfig, select)
         allTargets |= targets

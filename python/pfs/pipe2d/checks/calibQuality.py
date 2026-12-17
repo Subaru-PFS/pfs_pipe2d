@@ -165,7 +165,7 @@ def _rmsResults(
                 continue
             context.addMetric(f"{prefix}.reserved{axis}{quantity}", value)
             key = f"{thresholdPrefix}{thresholdName}{axis}"
-            threshold = context.threshold(key, THRESHOLDS[key])
+            threshold = context.threshold(key, THRESHOLDS[key], arm=camera[0])
             message = threshold.describe(value, f"{label} reserved {axis.lower()} {description}")
             if axis == "Y" and isFinite(value):
                 message += f"; approx {value * kmsPerPix:.2g} km/s"
@@ -195,7 +195,7 @@ def checkDetectorMap(context: Context) -> Iterator[Result]:
         dof = getMetadataValue(metadata, section, "finalDof")
         reduced = chi2 / dof if isFinite(chi2) and isFinite(dof) and dof > 0 else float("nan")
         context.addMetric(f"{prefix}.reducedChi2", reduced)
-        threshold = context.threshold("detectorMapReducedChi2", THRESHOLDS["detectorMapReducedChi2"])
+        threshold = context.threshold("detectorMapReducedChi2", THRESHOLDS["detectorMapReducedChi2"], arm=arm)
         yield Result(
             threshold.status(reduced),
             threshold.describe(reduced, f"detectorMap {camera} final chi2/dof"),
@@ -204,7 +204,7 @@ def checkDetectorMap(context: Context) -> Iterator[Result]:
 
         numLines = getMetadataValue(metadata, section, "fitNumLines")
         context.addMetric(f"{prefix}.fitNumLines", numLines)
-        threshold = context.threshold("detectorMapNumLines", THRESHOLDS["detectorMapNumLines"])
+        threshold = context.threshold("detectorMapNumLines", THRESHOLDS["detectorMapNumLines"], arm=arm)
         yield Result(
             threshold.status(numLines),
             threshold.describe(numLines, f"detectorMap {camera} lines used in fit"),
@@ -224,13 +224,15 @@ def _fiberFraction(context: Context, camera: str) -> Result:
     lines = context.get(refs[0])
     used = (np.asarray(lines.status) & _detectorMapUsedBit()) != 0
     fiberIds = set(int(ff) for ff in np.unique(np.asarray(lines.fiberId)[used]))
-    pfsConfig = context.pfsConfig(context.visits("detectorMap")[0])
+    pfsConfig = context.pfsConfig(context.visits("detectorMap", camera)[0])
     # fitDetectorMap uses all lit fibers, including those masked for later processing
     select = selectIlluminated(pfsConfig, [spectrograph], includeMasked=True)
     wanted = set(int(ff) for ff in np.asarray(pfsConfig.fiberId)[select])
     fraction = len(wanted & fiberIds) / len(wanted) if wanted else float("nan")
     context.addMetric(f"calibQuality.detectorMap.{camera}.fiberFraction", fraction)
-    threshold = context.threshold("detectorMapFiberFraction", THRESHOLDS["detectorMapFiberFraction"])
+    threshold = context.threshold(
+        "detectorMapFiberFraction", THRESHOLDS["detectorMapFiberFraction"], arm=arm
+    )
     return Result(
         threshold.status(fraction),
         threshold.describe(
@@ -343,10 +345,10 @@ def checkFiberProfiles(context: Context) -> Iterator[Result]:
     if not context.hasStep("fiberProfiles"):
         yield Result(Status.SKIP, "No fiberProfiles step in manifest")
         return
-    visits = context.visits("science")
-    pfsConfig = context.pfsConfig(visits[0]) if visits else None
     for camera in context.stepCameras("fiberProfiles"):
         arm, spectrograph = camera[0], int(camera[1:])
+        # The first science visit the camera has (any science visit if it has none)
+        visits = context.visits("science", camera) or context.visits("science")
         refs = context.queryStep("fiberProfiles", "fiberProfiles", arm=arm, spectrograph=spectrograph)
         if not refs:
             yield Result(Status.FAIL, f"No fiberProfiles for {camera}", name=camera)
@@ -354,6 +356,7 @@ def checkFiberProfiles(context: Context) -> Iterator[Result]:
         profiles = context.get(refs[0])
         fiberIds = set(int(ff) for ff in profiles.fiberId)
         context.addMetric(f"calibQuality.fiberProfiles.{camera}.numProfiles", len(fiberIds))
+        pfsConfig = context.pfsConfig(visits[0]) if visits else None
         if pfsConfig is None:
             yield Result(Status.PASS, f"fiberProfiles {camera}: {len(fiberIds)} profiles", name=camera)
             continue
@@ -362,7 +365,7 @@ def checkFiberProfiles(context: Context) -> Iterator[Result]:
         found = len(wanted & fiberIds)
         fraction = found / len(wanted) if wanted else float("nan")
         context.addMetric(f"calibQuality.fiberProfiles.{camera}.scienceFraction", fraction)
-        threshold = context.threshold("fiberProfilesFraction", THRESHOLDS["fiberProfilesFraction"])
+        threshold = context.threshold("fiberProfilesFraction", THRESHOLDS["fiberProfilesFraction"], arm=arm)
         yield Result(
             threshold.status(fraction),
             threshold.describe(
@@ -380,9 +383,12 @@ def checkFiberNorms(context: Context) -> Iterator[Result]:
         return
     cameras = context.stepCameras("fiberNorms")
     arms = sorted(set(camera[0] for camera in cameras))
-    pfsConfig = context.pfsConfig(context.visits("fiberNorms")[0])
     for arm in arms:
-        spectrographs = [int(camera[1:]) for camera in cameras if camera[0] == arm]
+        armCameras = [camera for camera in cameras if camera[0] == arm]
+        spectrographs = [int(camera[1:]) for camera in armCameras]
+        # A visit that the arm has; the pfsConfig covers all spectrographs
+        armVisits = [visit for camera in armCameras for visit in context.visits("fiberNorms", camera)]
+        pfsConfig = context.pfsConfig(min(armVisits) if armVisits else context.visits("fiberNorms")[0])
         wanted = np.asarray(pfsConfig.fiberId)[selectIlluminated(pfsConfig, spectrographs)]
         refs = context.queryStep("fiberNorms_calib", "fiberNorms", arm=arm)
         if not refs:
@@ -405,7 +411,9 @@ def checkFiberNorms(context: Context) -> Iterator[Result]:
                     f"calibQuality.fiberNorms.{arm}.robustScatter",
                     0.741 * (quartiles[1] - quartiles[0]) / np.median(finite),
                 )
-        threshold = context.threshold("fiberNormsFiniteFraction", THRESHOLDS["fiberNormsFiniteFraction"])
+        threshold = context.threshold(
+            "fiberNormsFiniteFraction", THRESHOLDS["fiberNormsFiniteFraction"], arm=arm
+        )
         yield Result(
             threshold.status(fraction),
             threshold.describe(
@@ -455,8 +463,8 @@ def checkImagePsf(context: Context) -> Iterator[Result]:
         else:
             size = psfSize(context.get(refs[0]))
             context.addMetric(f"calibQuality.imagePsf.{camera}.size", size)
-            high = context.threshold("imagePsfSizeHigh", THRESHOLDS["imagePsfSizeHigh"])
-            low = context.threshold("imagePsfSizeLow", THRESHOLDS["imagePsfSizeLow"])
+            high = context.threshold("imagePsfSizeHigh", THRESHOLDS["imagePsfSizeHigh"], arm=arm)
+            low = context.threshold("imagePsfSizeLow", THRESHOLDS["imagePsfSizeLow"], arm=arm)
             yield Result(
                 worstStatus([high.status(size), low.status(size)]),
                 f"imagePsf {camera} size (determinant radius) = {size:.3g} pix "
@@ -490,7 +498,7 @@ def checkImagePsf(context: Context) -> Iterator[Result]:
         worstRms = float(np.nanmax(rms)) if np.any(np.isfinite(rms)) else float("nan")
         context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionMedian", median)
         context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionRms", worstRms)
-        threshold = context.threshold("tracePsfCorrectionRms", THRESHOLDS["tracePsfCorrectionRms"])
+        threshold = context.threshold("tracePsfCorrectionRms", THRESHOLDS["tracePsfCorrectionRms"], arm=arm)
         yield Result(
             threshold.status(worstRms),
             threshold.describe(

@@ -8,12 +8,13 @@ Thresholds are INITIAL VALUES, to be tuned after the first server run; they
 can be overridden in the manifest's ``checks.thresholds``.
 """
 
-from typing import Any, Iterator
+import dataclasses
+from typing import Any, Callable, Iterator
 
 import numpy as np
 
 from .core import Context, Result, Status, Threshold, register
-from .spectra import maskBits, selectTargets, spectrumStats
+from .spectra import ARM_RANGES, SpectrumStats, maskBits, selectTargets, spectrumStats
 
 __all__ = ()
 
@@ -51,6 +52,59 @@ INITIAL VALUE."""
 
 SKY_TARGET_TYPE = 2
 """`TargetType.SKY`"""
+
+
+def _visitArms(context: Context, visit: int) -> dict[int, list[str]]:
+    """Return the arms of each spectrograph with a science visit
+
+    Cameras may have different visits (e.g., some visits only have the r arm
+    and others the m arm, or one spectrograph's exposure is missing), so the
+    products merged over cameras cover only the wavelengths of the cameras
+    that have the visit, which may differ between spectrographs.
+
+    Parameters
+    ----------
+    context : `Context`
+        Context for the checks.
+    visit : `int`
+        Science visit.
+
+    Returns
+    -------
+    arms : `dict` [`int`, `list` of `str`]
+        Arms with the visit, indexed by spectrograph (only spectrographs
+        with the visit are included).
+    """
+    arms: dict[int, set[str]] = {}
+    for camera in context.visitCameras("science", visit):
+        arms.setdefault(int(camera[1:]), set()).add(camera[0])
+    return {spectrograph: sorted(arms[spectrograph]) for spectrograph in sorted(arms)}
+
+
+def _concatenateStats(parts: list[SpectrumStats], indices: list[np.ndarray]) -> SpectrumStats:
+    """Concatenate statistics measured for subsets of spectra
+
+    Parameters
+    ----------
+    parts : `list` of `SpectrumStats`
+        Statistics for each subset.
+    indices : `list` of `numpy.ndarray`
+        Indices of the spectra in each subset.
+
+    Returns
+    -------
+    stats : `SpectrumStats`
+        Statistics, in the order of the indices.
+    """
+    if len(parts) == 1:
+        return parts[0]
+    order = np.argsort(np.concatenate(indices))
+    return SpectrumStats(
+        *(
+            np.concatenate([getattr(part, field.name) for part in parts])[order]
+            for field in dataclasses.fields(SpectrumStats)
+        )
+    )
 
 
 def _pixelResults(context: Context, prefix: str, label: str, stats: Any, checkSky: bool) -> Iterator[Result]:
@@ -129,20 +183,30 @@ def checkMerged(context: Context) -> Iterator[Result]:
             continue
         merged = context.get(refs[0])
         pfsConfig = context.pfsConfig(visit)
-        select = selectTargets(pfsConfig, context.spectrographs)
-        wanted = np.asarray(pfsConfig.fiberId)[select]
+        spectrographArms = _visitArms(context, visit)
+        select = selectTargets(pfsConfig, list(spectrographArms))
         fiberId = np.asarray(merged.fiberId)
-        indices = np.flatnonzero(np.isin(fiberId, wanted))
         badMask = maskBits(merged.flags, MERGED_BAD_MASK)
-        stats = spectrumStats(
-            merged.wavelength[indices],
-            merged.flux[indices],
-            merged.mask[indices],
-            merged.variance[indices],
-            merged.sky[indices],
-            badMask,
-            context.arms,
-        )
+        # Each spectrograph's fibers are measured over the wavelengths of its arms with the visit
+        parts = []
+        partIndices = []
+        for spectrograph, arms in spectrographArms.items():
+            inSpectrograph = select & (np.asarray(pfsConfig.spectrograph) == spectrograph)
+            subset = np.flatnonzero(np.isin(fiberId, np.asarray(pfsConfig.fiberId)[inSpectrograph]))
+            partIndices.append(subset)
+            parts.append(
+                spectrumStats(
+                    merged.wavelength[subset],
+                    merged.flux[subset],
+                    merged.mask[subset],
+                    merged.variance[subset],
+                    merged.sky[subset],
+                    badMask,
+                    arms,
+                )
+            )
+        indices = np.sort(np.concatenate(partIndices))
+        stats = _concatenateStats(parts, partIndices)
         yield from _pixelResults(context, f"pfsMerged.{visit}", f"pfsMerged {visit}", stats, True)
 
         # LSF
@@ -198,12 +262,15 @@ def checkArm(context: Context) -> Iterator[Result]:
     The wavelength must be monotonic increasing for every fiber, and the flux
     must not be all zero.
     """
-    visits = context.visits("science")
-    if not visits:
+    if not context.visits("science"):
         yield Result(Status.SKIP, "No science visits in manifest")
         return
-    visit = visits[0]
     for camera in context.stepCameras("science"):
+        visits = context.visits("science", camera)
+        if not visits:
+            yield Result(Status.SKIP, f"No science visits for {camera}", name=camera)
+            continue
+        visit = visits[0]
         name = f"{visit}.{camera}"
         refs = context.queryStep(
             "pfsArm", "science", visit=visit, arm=camera[0], spectrograph=int(camera[1:])
@@ -237,9 +304,73 @@ def checkArm(context: Context) -> Iterator[Result]:
         )
 
 
-def _targetStats(context: Context, spectra: Any) -> Any:
-    """Measure pixel statistics for a `PfsTargetSpectra`"""
+def _observedArms(target: Any, default: list[str]) -> list[str]:
+    """Return the arms in which a target was observed
+
+    Parameters
+    ----------
+    target : `pfs.datamodel.PfsFiberArray`
+        Spectrum of a target, with its ``observations``.
+    default : `list` of `str`
+        Arms to use if the observations don't say.
+
+    Returns
+    -------
+    arms : `list` of `str`
+        Arms.
+    """
+    observations = getattr(target, "observations", None)
+    armList = getattr(observations, "arm", None)
+    if armList is None:
+        return default
+    arms = sorted({arm for value in armList for arm in str(value) if arm in ARM_RANGES})
+    return arms or default
+
+
+def _targetFiberId(target: Any) -> int | None:
+    """Return the fiberId of a single-visit target spectrum
+
+    Parameters
+    ----------
+    target : `pfs.datamodel.PfsFiberArray`
+        Spectrum of a target, with its ``observations``.
+
+    Returns
+    -------
+    fiberId : `int` or `None`
+        Fiber identifier, or `None` if the observations don't say.
+    """
+    observations = getattr(target, "observations", None)
+    fiberId = getattr(observations, "fiberId", None)
+    if fiberId is None or len(fiberId) == 0:
+        return None
+    return int(fiberId[0])
+
+
+def _targetStats(
+    context: Context, spectra: Any, arms: list[str] | Callable[[Any], list[str]] | None = None
+) -> Any:
+    """Measure pixel statistics for a `PfsTargetSpectra`
+
+    Parameters
+    ----------
+    context : `Context`
+        Context for the checks.
+    spectra : `pfs.datamodel.PfsTargetSpectra`
+        Spectra of targets.
+    arms : `list` of `str` or callable, optional
+        Arms covered by the spectra, or a function returning the arms
+        covered by a target's spectrum. If `None`, the arms are those in
+        which each target was observed (from its ``observations``; default:
+        the arms of the science cameras).
+
+    Returns
+    -------
+    stats : `SpectrumStats`
+        Statistics, one value per target.
+    """
     targets = list(spectra.values())
+    default = sorted({camera[0] for camera in context.stepCameras("science")})
     if not targets:
         return spectrumStats(
             np.zeros((0, 1)),
@@ -248,19 +379,34 @@ def _targetStats(context: Context, spectra: Any) -> Any:
             np.zeros((0, 1)),
             None,
             0,
-            context.arms,
+            arms if isinstance(arms, list) else default,
         )
     badMask = maskBits(targets[0].flags, TARGET_BAD_MASK)
     hasSky = all(getattr(target, "sky", None) is not None for target in targets)
-    return spectrumStats(
-        np.array([target.wavelength for target in targets]),
-        np.array([target.flux for target in targets]),
-        np.array([target.mask for target in targets]),
-        np.array([target.variance for target in targets]),
-        np.array([target.sky for target in targets]) if hasSky else None,
-        badMask,
-        context.arms,
-    )
+    # Targets may have been observed with different arms (e.g., coadds of visits with different arms),
+    # so measure the targets with the same arms together.
+    byArms: dict[tuple[str, ...], list[int]] = {}
+    for index, target in enumerate(targets):
+        if arms is None:
+            targetArms = _observedArms(target, default)
+        else:
+            targetArms = arms(target) if callable(arms) else arms
+        byArms.setdefault(tuple(targetArms), []).append(index)
+    parts = []
+    for targetArms, indices in byArms.items():
+        subset = [targets[index] for index in indices]
+        parts.append(
+            spectrumStats(
+                np.array([target.wavelength for target in subset]),
+                np.array([target.flux for target in subset]),
+                np.array([target.mask for target in subset]),
+                np.array([target.variance for target in subset]),
+                np.array([target.sky for target in subset]) if hasSky else None,
+                badMask,
+                list(targetArms),
+            )
+        )
+    return _concatenateStats(parts, [np.array(indices) for indices in byArms.values()])
 
 
 @register("sanity", "pfsCalibrated")
@@ -275,7 +421,20 @@ def checkCalibrated(context: Context) -> Iterator[Result]:
         if not refs:
             yield Result(Status.FAIL, f"No pfsCalibrated for visit {visit}", name=str(visit))
             continue
-        stats = _targetStats(context, context.get(refs[0]))
+        # Each target is measured over the wavelengths of the arms of its spectrograph with the visit
+        spectrographArms = _visitArms(context, visit)
+        allArms = sorted({arm for arms in spectrographArms.values() for arm in arms})
+        pfsConfig = context.pfsConfig(visit)
+        fiberSpectrograph = {
+            int(fiberId): int(spectrograph)
+            for fiberId, spectrograph in zip(pfsConfig.fiberId, pfsConfig.spectrograph)
+        }
+
+        def targetArms(target: Any) -> list[str]:
+            spectrograph = fiberSpectrograph.get(_targetFiberId(target))
+            return spectrographArms.get(spectrograph, allArms)
+
+        stats = _targetStats(context, context.get(refs[0]), targetArms)
         yield from _pixelResults(context, f"pfsCalibrated.{visit}", f"pfsCalibrated {visit}", stats, False)
 
 

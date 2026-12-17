@@ -8,12 +8,13 @@ Subcommands:
     the output directory. The exit status is 1 if any check fails, else 0.
 ``update-baseline``
     Write a regression baseline from a ``metrics.json``, preserving the
-    tolerances of an existing baseline.
+    tolerances of an existing baseline; metrics may be excluded by glob.
 ``list``
     List the registered checks.
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import sys
@@ -44,6 +45,13 @@ def makeParser() -> argparse.ArgumentParser:
     run.add_argument("--calib", default=None, help="Calibration collection (default <instrument>/calib)")
     run.add_argument("--tiers", help=f"Comma-separated tiers to run (default all: {','.join(TIERS)})")
     run.add_argument("--checks", help="Glob for the checks (tier.name) to run")
+    run.add_argument(
+        "--max-wall-time",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Maximum total wall time (overrides the manifest's checks.maxWallTime)",
+    )
     run.add_argument("-q", "--quiet", action="store_true", help="Don't print progress")
 
     update = subparsers.add_parser("update-baseline", help="Write a regression baseline from metrics")
@@ -54,6 +62,14 @@ def makeParser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Relative tolerance for new non-performance metrics (default by metric kind)",
+    )
+    update.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Exclude metrics whose names match this glob (repeatable); matching entries already in the "
+        "baseline are removed",
     )
 
     subparsers.add_parser("list", help="List the registered checks")
@@ -95,6 +111,7 @@ def runCommand(args: argparse.Namespace) -> int:
         print(result.message, file=sys.stderr)
         return 1
     info["name"] = manifest.name
+    info["title"] = manifest.title
 
     baseline = args.baseline
     if baseline is None and manifest.checks.get("baseline"):
@@ -113,8 +130,21 @@ def runCommand(args: argparse.Namespace) -> int:
         setupResults.append(result)
 
     context = Context(
-        manifest, butler, args.rerun, calib=calib, timings=args.timings, baseline=baseline, log=log
+        manifest,
+        butler,
+        args.rerun,
+        calib=calib,
+        timings=args.timings,
+        baseline=baseline,
+        log=log,
+        maxWallTime=args.max_wall_time,
     )
+    try:
+        context.validateThresholds()
+    except ValueError as exc:
+        result = Result(Status.FAIL, f"Invalid thresholds in manifest {args.manifest}: {exc}")
+        result.tier, result.check = "setup", "thresholds"
+        setupResults.append(result)
     tiers = args.tiers.split(",") if args.tiers else None
     if tiers:
         unknown = set(tiers) - set(TIERS)
@@ -143,12 +173,20 @@ def updateBaselineCommand(args: argparse.Namespace) -> int:
         Exit status.
     """
     metrics = readMetrics(args.metrics)
+    exclude = args.exclude or []
+
+    def isExcluded(name: str) -> bool:
+        """Is a metric excluded by the ``--exclude`` globs?"""
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)
+
     existing: dict[str, Any] = {}
     if os.path.exists(args.baseline):
         with open(args.baseline) as fd:
             text = fd.read()
         existing = json.loads(text) if text.strip() else {}
     old = readBaseline(args.baseline) or {}
+    excluded = {name for name in set(metrics) | set(old) if isExcluded(name)}
+    metrics = {name: value for name, value in metrics.items() if name not in excluded}
     new = updateBaseline(metrics, old, args.tolerance_default)
     output = {key: value for key, value in existing.items() if key != "metrics"}
     output["metrics"] = new
@@ -158,8 +196,14 @@ def updateBaselineCommand(args: argparse.Namespace) -> int:
         json.dump(output, fd, indent=2, sort_keys=False)
         fd.write("\n")
     added = len(set(new) - set(old))
-    dropped = len(set(old) - set(new))
-    print(f"Wrote {len(new)} metrics to {args.baseline} ({added} new, {dropped} dropped)")
+    dropped = len(set(old) - set(new) - excluded)
+    message = f"Wrote {len(new)} metrics to {args.baseline} ({added} new, {dropped} dropped"
+    if exclude:
+        removed = len(set(old) & excluded)
+        message += (
+            f"; {len(excluded)} excluded by {', '.join(exclude)}, {removed} of them removed from the baseline"
+        )
+    print(message + ")")
     return 0
 
 

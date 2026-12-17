@@ -4,7 +4,8 @@ The wall time of each step comes from the ``timings.tsv`` file written by the
 integration test script; per-task CPU time, maximum resident set size and wall
 span come from the ``<label>_metadata`` datasets written by pipetask.
 
-Exceeding the maximum wall time (``checks.maxWallTime`` in the manifest) or
+Exceeding the maximum wall time (``checks.maxWallTime`` in the manifest, or
+``pfsPipe2dChecks.py run --max-wall-time``) or
 the maximum resident set size (``checks.maxRssGB``) is a ``WARN``, never a
 ``FAIL``; so is a performance regression against the baseline (see
 `pfs.pipe2d.checks.regression.defaultSeverity`).
@@ -161,7 +162,9 @@ def checkWallTime(context: Context) -> Iterator[Result]:
                 Status.FAIL, f"Step {timing.step} didn't finish (status {timing.status!r})", name=timing.step
             )
         elif timing.skipped:
-            yield Result(Status.WARN, f"Step {timing.step} was skipped", name=timing.step)
+            # A step skips itself when it doesn't apply (e.g., nirCalibs without n cameras, or the
+            # drp_qa steps without drp_qa); the completeness checks report any missing products.
+            yield Result(Status.SKIP, f"Step {timing.step} was skipped", name=timing.step)
         elif not timing.succeeded:
             yield Result(
                 Status.FAIL, f"Step {timing.step} failed (status {timing.status!r})", name=timing.step
@@ -169,7 +172,7 @@ def checkWallTime(context: Context) -> Iterator[Result]:
 
     total = totalWallTime(timings)
     context.addMetric("perf.total.wall", total)
-    maxWallTime = context.setting("maxWallTime")
+    maxWallTime = context.maxWallTime
     breakdown = ", ".join(
         f"{timing.step} {_formatDuration(timing.wall)}"
         for timing in timings.values()

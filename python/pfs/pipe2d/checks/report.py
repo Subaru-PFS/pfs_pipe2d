@@ -9,6 +9,8 @@ from collections import Counter
 from typing import Any, Mapping, Sequence
 from xml.etree import ElementTree
 
+from pfs.pipe2d.manifest import DEFAULT_TITLE
+
 from .core import TIERS, Result, Status, worstStatus
 
 __all__ = ("HEADLINE_METRICS", "overallStatus", "writeOutputs", "summaryText", "junitXml", "readMetrics")
@@ -75,14 +77,16 @@ def summaryText(results: Sequence[Result], metrics: Mapping[str, float], info: M
     """Return the markdown summary
 
     The first lines are suitable for a notification: the overall status, the
-    counts and the total wall time.
+    counts and the total wall time. The headline names the test by its title
+    (``info["title"]``; default ``integration test``).
     """
     overall = overallStatus(results)
     counts = Counter(result.status for result in results)
     countText = ", ".join(f"{counts.get(status, 0)} {status.value}" for status in Status)
     wall = metrics.get("perf.total.wall")
     lines = [
-        f"PFS 2D DRP integration test ({info.get('name', '')}, rerun {info.get('rerun', '')}): "
+        f"PFS 2D DRP {info.get('title') or DEFAULT_TITLE} ({info.get('name', '')}, "
+        f"rerun {info.get('rerun', '')}): "
         f"**{overall.value}**",
         f"Checks: {countText}; total pipeline wall time {_formatDuration(wall)}",
         "",

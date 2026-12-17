@@ -284,6 +284,73 @@ def _missingExceptions() -> tuple[type[BaseException], ...]:
     return (MissingCollectionError, MissingDatasetTypeError)
 
 
+ARMS = ("b", "r", "m", "n")
+"""Arms of the spectrographs, as used for per-arm threshold overrides"""
+
+THRESHOLD_KEYS = ("warn", "fail")
+"""Keys of a threshold override"""
+
+CROSS_ARM_THRESHOLDS = frozenset(
+    ("goodSpectra", "badPixels", "zeroSpectra", "skyResidual", "coverage", "fluxStandards")
+)
+"""Thresholds that are evaluated on products combining arms (e.g., pfsMerged)
+
+These don't accept per-arm overrides. The others are evaluated per camera, and
+accept them.
+"""
+
+
+def _checkThresholdOverride(name: str, values: Any) -> None:
+    """Check a threshold override from the manifest
+
+    Parameters
+    ----------
+    name : `str`
+        Name of the threshold.
+    values : `object`
+        Override from ``checks.thresholds.<name>``: a mapping with ``warn``
+        and/or ``fail``, and/or per-arm mappings with ``warn`` and/or
+        ``fail``.
+
+    Raises
+    ------
+    ValueError
+        If the override is not valid.
+    """
+    what = f"checks.thresholds.{name}"
+    if not isinstance(values, Mapping):
+        raise ValueError(f"{what} must be a mapping with warn/fail and/or arms; got {values!r}")
+    unknown = set(values) - set(THRESHOLD_KEYS) - set(ARMS)
+    if unknown:
+        raise ValueError(
+            f"{what} has unknown keys {sorted(str(key) for key in unknown)}: expected "
+            f"{', '.join(THRESHOLD_KEYS)} and/or arms ({', '.join(ARMS)})"
+        )
+    entries = [(what, values)]
+    for arm in ARMS:
+        if arm not in values:
+            continue
+        if name in CROSS_ARM_THRESHOLDS:
+            raise ValueError(
+                f"{what}.{arm}: {name} is evaluated on products combining arms, so it can't have "
+                "per-arm overrides; use warn/fail"
+            )
+        entry = values[arm]
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{what}.{arm} must be a mapping with warn and/or fail; got {entry!r}")
+        unknown = set(entry) - set(THRESHOLD_KEYS)
+        if unknown:
+            raise ValueError(
+                f"{what}.{arm} has unknown keys {sorted(str(key) for key in unknown)}: expected "
+                f"{' and/or '.join(THRESHOLD_KEYS)}"
+            )
+        entries.append((f"{what}.{arm}", entry))
+    for label, entry in entries:
+        for key in THRESHOLD_KEYS:
+            if key in entry and (isinstance(entry[key], bool) or not isFinite(entry[key])):
+                raise ValueError(f"{label}.{key} must be a number; got {entry[key]!r}")
+
+
 TIMESTAMP_REGEX = re.compile(r"^\d{8}T\d{6}Z$")
 """Regular expression for the timestamp component of a pipetask output RUN"""
 
@@ -309,6 +376,9 @@ class Context:
         Number of datasets to keep in the read cache.
     log : callable, optional
         Function for log messages.
+    maxWallTime : `float`, optional
+        Maximum total wall time (seconds); overrides ``checks.maxWallTime``
+        in the manifest.
     """
 
     def __init__(
@@ -321,6 +391,7 @@ class Context:
         baseline: str | None = None,
         cacheSize: int = 3,
         log: Callable[[str], None] | None = None,
+        maxWallTime: float | None = None,
     ):
         self.manifest = manifest
         self.butler = butler
@@ -328,6 +399,7 @@ class Context:
         self.calib = calib
         self.timings = timings
         self.baseline = baseline
+        self._maxWallTime = maxWallTime
         self.metrics: dict[str, float] = {}
         self.log = log if log is not None else (lambda message: None)
         self._cache: OrderedDict[Any, Any] = OrderedDict()
@@ -364,48 +436,161 @@ class Context:
         """Return a value from the ``checks`` section of the manifest"""
         return self.settings.get(key, default)
 
-    def threshold(self, name: str, default: Threshold) -> Threshold:
+    @property
+    def maxWallTime(self) -> float | None:
+        """Maximum total wall time (seconds), or `None` if there's no limit
+
+        The value given to the constructor (``--max-wall-time``) overrides
+        ``checks.maxWallTime`` in the manifest.
+        """
+        if self._maxWallTime is not None:
+            return float(self._maxWallTime)
+        value = self.setting("maxWallTime")
+        return float(value) if value is not None else None
+
+    def validateThresholds(self) -> None:
+        """Check the threshold overrides in the manifest
+
+        Raises
+        ------
+        ValueError
+            If ``checks.thresholds`` is not valid.
+        """
+        overrides = self.settings.get("thresholds") or {}
+        if not isinstance(overrides, Mapping):
+            raise ValueError(f"checks.thresholds must be a mapping; got {overrides!r}")
+        for name, values in overrides.items():
+            _checkThresholdOverride(name, values)
+
+    def threshold(self, name: str, default: Threshold, arm: str | None = None) -> Threshold:
         """Return a threshold, with any override from the manifest
 
         Overrides are in ``checks.thresholds.<name>``, with keys ``warn``
-        and/or ``fail``.
+        and/or ``fail`` that apply to all arms, and/or per-arm entries keyed
+        by arm (e.g., ``n: {warn: 0.2, fail: 0.4}``) that override them for
+        that arm. Per-arm overrides are not allowed for the thresholds in
+        `CROSS_ARM_THRESHOLDS`, which are evaluated on products combining
+        arms (pfsMerged, pfsCalibrated, pfsCoadd, flux calibration).
+
+        Parameters
+        ----------
+        name : `str`
+            Name of the threshold.
+        default : `Threshold`
+            Default threshold.
+        arm : `str`, optional
+            Arm (``b``, ``r``, ``m`` or ``n``) of the measurement, for
+            per-arm overrides.
+
+        Returns
+        -------
+        threshold : `Threshold`
+            Threshold, with overrides applied.
+
+        Raises
+        ------
+        ValueError
+            If the override is not valid.
         """
         overrides = self.settings.get("thresholds") or {}
-        return default.override(overrides.get(name))
+        if not isinstance(overrides, Mapping):
+            raise ValueError(f"checks.thresholds must be a mapping; got {overrides!r}")
+        values = overrides.get(name)
+        if values is None:
+            return default
+        _checkThresholdOverride(name, values)
+        threshold = default.override({key: values[key] for key in THRESHOLD_KEYS if key in values})
+        if arm is not None and values.get(arm):
+            threshold = threshold.override(values[arm])
+        return threshold
 
     def hasStep(self, step: str) -> bool:
         """Return whether the manifest includes a step"""
         return step in self.manifest.steps
 
-    def visits(self, step: str) -> list[int]:
-        """Return the visits for a step, or an empty list if it's absent"""
-        return self.manifest.visits(step) if self.hasStep(step) else []
+    def visits(self, step: str, camera: str | None = None) -> list[int]:
+        """Return the visits for a step
+
+        Parameters
+        ----------
+        step : `str`
+            Name of step.
+        camera : `str`, optional
+            Camera for which to return the visits (default: the union over
+            the step's cameras). Cameras may have different visits.
+
+        Returns
+        -------
+        visits : `list` of `int`
+            Sorted visits; empty if the step is absent from the manifest, or
+            the camera isn't processed by the step.
+        """
+        if not self.hasStep(step):
+            return []
+        if camera is not None and camera not in self.manifest.stepCameras(step):
+            return []
+        return self.manifest.visits(step, camera)
 
     def stepCameras(self, step: str) -> list[str]:
         """Return the cameras for a step (default: all cameras)"""
         return self.manifest.stepCameras(step) if self.hasStep(step) else self.cameras
 
-    def observingVisits(self) -> list[int]:
+    def observingVisits(self, camera: str | None = None) -> list[int]:
         """Visits processed by the ``observing`` step
 
         As in ``pfs_integration_test.sh``: the visits of the ``observing``
         step in the manifest if present, otherwise those of the ``fiberNorms``
         step (the quartz) plus the first ``science`` visit.
+
+        Parameters
+        ----------
+        camera : `str`, optional
+            Camera for which to return the visits (default: the union over
+            all cameras). Without an ``observing`` step, these are the
+            camera's ``fiberNorms`` visits, plus the first ``science`` visit
+            if the camera has it (the script processes that visit for all
+            cameras, but there are only data for the cameras that have it).
+
+        Returns
+        -------
+        visits : `list` of `int`
+            Sorted visits.
         """
         if self.hasStep("observing"):
-            return self.visits("observing")
+            return self.visits("observing", camera)
         science = self.visits("science")
-        return sorted(set(self.visits("fiberNorms")) | set(science[:1]))
+        if camera is None:
+            return sorted(set(self.visits("fiberNorms")) | set(science[:1]))
+        first = set(science[:1]) & set(self.visits("science", camera))
+        return sorted(set(self.visits("fiberNorms", camera)) | first)
 
-    def stepVisits(self, step: str) -> list[int]:
+    def stepVisits(self, step: str, camera: str | None = None) -> list[int]:
         """Visits processed by a step
 
         As `visits`, except that the ``observing`` step has a default (see
         `observingVisits`).
         """
         if step == "observing":
-            return self.observingVisits()
-        return self.visits(step)
+            return self.observingVisits(camera)
+        return self.visits(step, camera)
+
+    def visitCameras(self, step: str, visit: int) -> list[str]:
+        """Return the cameras of a step that have a visit
+
+        Parameters
+        ----------
+        step : `str`
+            Name of step (``observing`` has a default: see
+            `observingVisits`).
+        visit : `int`
+            Visit.
+
+        Returns
+        -------
+        cameras : `list` of `str`
+            The step's cameras that process the visit.
+        """
+        return [camera for camera in self.stepCameras(step) if visit in self.stepVisits(step, camera)]
 
     def stepRan(self, step: str) -> bool:
         """Is a step expected to have run?

@@ -149,7 +149,9 @@ def checkGate(context: Context) -> Iterator[Result]:
             continue
         collection = context.collection(qaStep)
         if not context.collectionExists(collection):
-            yield Result(Status.FAIL, f"Collection {collection} not found: step {qaStep!r} not run?", name=qaStep)
+            yield Result(
+                Status.FAIL, f"Collection {collection} not found: step {qaStep!r} not run?", name=qaStep
+            )
             continue
         tables = {
             name: readQaTable(context, modules, name, visits, [collection])
@@ -217,6 +219,8 @@ def checkReductionStats(context: Context) -> Iterator[Result]:
         return
     for visit in visits:
         for camera in context.stepCameras("science"):
+            if visit not in context.visits("science", camera):
+                continue  # Cameras may have different visits
             select = (table["visit"] == visit) & (table["arm"] == camera[0])
             select &= table["spectrograph"].astype(int) == int(camera[1:])
             rows = table[select]
@@ -251,7 +255,9 @@ def checkFiberProfilesQa(context: Context) -> Iterator[Result]:
     if modules.calibProfiles is None or modules.registry is None:
         yield Result(Status.SKIP, "drp_qa comparison/registry modules not available")
         return
-    visits = context.visits("science")
+    # The script measures the fiberProfiles with the first science visit, unless the manifest has a
+    # fiberProfilesQa step
+    visits = context.visits("fiberProfilesQa" if context.hasStep("fiberProfilesQa") else "science")
     if not visits:
         yield Result(Status.SKIP, "No visits for fiberProfilesQa")
         return
@@ -325,9 +331,9 @@ def checkSlitOffsets(context: Context) -> Iterator[Result]:
     if not context.hasStep("detectorMap"):
         yield Result(Status.SKIP, "No detectorMap step in manifest")
         return
-    threshold = context.threshold("slitOffsetOutliers", SLIT_OFFSET_OUTLIERS)
     for camera in context.stepCameras("detectorMap"):
         arm, spectrograph = camera[0], int(camera[1:])
+        threshold = context.threshold("slitOffsetOutliers", SLIT_OFFSET_OUTLIERS, arm=arm)
         refs = context.query(
             "detectorMap_calib", context.calib, findFirst=False, arm=arm, spectrograph=spectrograph
         )
@@ -351,7 +357,13 @@ def checkSlitOffsets(context: Context) -> Iterator[Result]:
         )
         flagged = modules.slitOffsets.flagOutliers(residuals)
         summary = modules.slitOffsets.offsetSummary(flagged)
-        for key in ("nSlitOffsetOutliers", "maxSpatialResid", "maxSpectralResid", "spatialScale", "spectralScale"):
+        for key in (
+            "nSlitOffsetOutliers",
+            "maxSpatialResid",
+            "maxSpectralResid",
+            "spatialScale",
+            "spectralScale",
+        ):
             context.addMetric(f"drpQa.slitOffsets.{camera}.{key}", summary[key])
         number = summary["nSlitOffsetOutliers"]
         message = threshold.describe(number, f"detectorMap {camera} slit offset outliers")
@@ -361,6 +373,7 @@ def checkSlitOffsets(context: Context) -> Iterator[Result]:
             if len(outliers) > 10:
                 message += ", ..."
         message += (
-            f"; robust scale spatial {summary['spatialScale']:.3g}, spectral {summary['spectralScale']:.3g} pix"
+            f"; robust scale spatial {summary['spatialScale']:.3g}, "
+            f"spectral {summary['spectralScale']:.3g} pix"
         )
         yield Result(threshold.status(number), message, name=camera)
