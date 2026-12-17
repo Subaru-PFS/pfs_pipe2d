@@ -24,6 +24,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import numpy as np
 
 __all__ = (
+    "EXPOSURE_QA_DATASETS",
+    "EXPOSURE_QA_STEPS",
     "Status",
     "Result",
     "Threshold",
@@ -51,6 +53,22 @@ class Status(str, enum.Enum):
 
 STATUS_SEVERITY = {Status.PASS: 0, Status.SKIP: 1, Status.WARN: 2, Status.FAIL: 3}
 """Severity of each status, for determining the worst"""
+
+EXPOSURE_QA_STEPS = {
+    "detectorMap": "detectorMapQa",
+    "fiberNorms": "fiberNormsQa",
+    "observing": "observingQa",
+    "science": "scienceQa",
+}
+"""Steps that run drp_qa on the exposures reduced by a step: step --> qa step
+
+Each qa step's outputs are judged separately: a visit reduced by more than one
+step (e.g., the fiberNorms quartz, also reduced by the ``observing`` step) is
+measured and judged for each reduction.
+"""
+
+EXPOSURE_QA_DATASETS = ("iqQaMetrics", "dmLineResidualMetrics", "reductionStats")
+"""drp_qa products of each per-exposure qa step"""
 
 TIERS = ("completeness", "sanity", "calibQuality", "drpQa", "performance", "regression")
 """Tiers of checks, in the order in which they are run
@@ -379,22 +397,23 @@ class Context:
         science = self.visits("science")
         return sorted(set(self.visits("fiberNorms")) | set(science[:1]))
 
-    def qaVisits(self) -> list[int]:
-        """Visits processed by drp_qa
+    def stepVisits(self, step: str) -> list[int]:
+        """Visits processed by a step
 
-        As in ``pfs_integration_test.sh``: the visits of the ``qa`` step in
-        the manifest if present, otherwise the ``science`` and ``fiberNorms``
-        visits, plus the ``observing`` step's visits if the manifest has that
-        step and they don't overlap with the others.
+        As `visits`, except that the ``observing`` step has a default (see
+        `observingVisits`).
         """
-        if self.hasStep("qa"):
-            return self.visits("qa")
-        visits = set(self.visits("science")) | set(self.visits("fiberNorms"))
-        if self.hasStep("observing"):
-            observing = set(self.visits("observing"))
-            if not observing & visits:
-                visits |= observing
-        return sorted(visits)
+        if step == "observing":
+            return self.observingVisits()
+        return self.visits(step)
+
+    def stepRan(self, step: str) -> bool:
+        """Is a step expected to have run?
+
+        Every step in the manifest, plus the ``observing`` step, which has a
+        default.
+        """
+        return step == "observing" or self.hasStep(step)
 
     def collection(self, step: str) -> str:
         """Return the output collection for a step"""

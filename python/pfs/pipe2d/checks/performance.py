@@ -295,9 +295,9 @@ def _runTime(run: str) -> float:
 def selectRuns(runs: list[str], start: float | None = None) -> list[str]:
     """Select the pipetask output RUNs of the latest execution of a step
 
-    A step may have several pipetask runs (e.g., the qa step runs two
-    pipelines into the same output collection), so all the RUNs from the
-    latest execution of the step are used.
+    A step may have several pipetask runs (e.g., the bootstrap step runs one
+    per camera), so all the RUNs from the latest execution of the step are
+    used.
 
     Parameters
     ----------

@@ -60,6 +60,9 @@ DEFAULT_TOLERANCES = (
     (r"\.traceCorrectionRms$", {"abs": 0.02, "direction": "lower"}),
     # imagePsf size (pix)
     (r"^calibQuality\.imagePsf\..*\.size$", {"rel": 0.05, "direction": "both"}),
+    # drp_qa slit offset outliers of the detectorMap (number per camera; pix)
+    (r"\.nSlitOffsetOutliers$", {"abs": 2, "direction": "lower"}),
+    (r"^drpQa\.slitOffsets\..*(Resid|Scale)$", {"rel": 0.5, "direction": "lower"}),
     # Numbers of lines/profiles/standards: more is better
     (
         r"(NumLines|numLines|linesPerFiber|numProfiles|nProfiles|numFluxStd|nLines)",

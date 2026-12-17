@@ -200,16 +200,23 @@ def _fiberFraction(context: Context, camera: str) -> Result:
     )
 
 
-@register("calibQuality", "detectorMapAdjustment")
-def checkAdjustment(context: Context) -> Iterator[Result]:
-    """Check the detectorMap adjustments in the science reductions"""
-    visits = context.visits("science")
-    if not visits:
-        yield Result(Status.SKIP, "No science visits in manifest")
-        return
-    refs = context.queryStep("reduceExposure_metadata", "science", visit=visits)
+def _adjustmentResults(context: Context, step: str, visits: list[int], prefix: str) -> Iterator[Result]:
+    """Check the detectorMap adjustments of the reductions of a step
+
+    Parameters
+    ----------
+    context : `Context`
+        Context for the checks.
+    step : `str`
+        Step whose ``reduceExposure_metadata`` to read.
+    visits : `list` [`int`]
+        Visits reduced by the step.
+    prefix : `str`
+        Prefix for the metric names.
+    """
+    refs = context.queryStep("reduceExposure_metadata", step, visit=visits)
     if not refs:
-        yield Result(Status.FAIL, "No reduceExposure_metadata for science visits")
+        yield Result(Status.FAIL, f"No reduceExposure_metadata in {context.collection(step)}")
         return
     for ref in sorted(refs, key=lambda ref: (int(ref.dataId["visit"]), str(ref.dataId["arm"]))):
         visit = int(ref.dataId["visit"])
@@ -231,10 +238,9 @@ def checkAdjustment(context: Context) -> Iterator[Result]:
                 name=f"{visit}.{camera}",
             )
             continue
-        prefix = f"calibQuality.adjustment.{visit}.{camera}"
         for result in _rmsResults(
             context,
-            prefix,
+            f"{prefix}.{visit}.{camera}",
             f"adjustment {visit} {camera}",
             metadata,
             ADJUST_DETECTORMAP_SECTION,
@@ -243,6 +249,35 @@ def checkAdjustment(context: Context) -> Iterator[Result]:
         ):
             result.name = f"{visit}.{result.name}"
             yield result
+
+
+@register("calibQuality", "detectorMapAdjustment")
+def checkAdjustment(context: Context) -> Iterator[Result]:
+    """Check the detectorMap adjustments in the science reductions"""
+    visits = context.visits("science")
+    if not visits:
+        yield Result(Status.SKIP, "No science visits in manifest")
+        return
+    yield from _adjustmentResults(context, "science", visits, "calibQuality.adjustment")
+
+
+@register("calibQuality", "detectorMapValidation")
+def checkDetectorMapValidation(context: Context) -> Iterator[Result]:
+    """Check the adjustments of the detectorMap exposures to the new detectorMap
+
+    The ``detectorMapQa`` step reduces the exposures used to fit the
+    detectorMap with the certified detectorMap; the adjustment of each
+    measures how well it describes them.
+    """
+    if not context.hasStep("detectorMap"):
+        yield Result(Status.SKIP, "No detectorMap step in manifest")
+        return
+    if not context.collectionExists(context.collection("detectorMapQa")):
+        # The completeness checks report the step's absence if drp_qa is available
+        yield Result(Status.SKIP, "No detectorMapQa outputs (drp_qa not set up?)")
+        return
+    visits = context.visits("detectorMap")
+    yield from _adjustmentResults(context, "detectorMapQa", visits, "calibQuality.detectorMapValidation")
 
 
 @register("calibQuality", "fiberProfiles")

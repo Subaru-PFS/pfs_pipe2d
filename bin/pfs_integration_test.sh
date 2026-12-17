@@ -36,11 +36,15 @@ if [[ "$(uname -s)" == Darwin ]]; then
     fi
 fi
 
-ALL_STEPS="repo ingest flat bias dark bootstrap imagePsf detectorMap fiberProfiles measureFiberProfiles fiberNorms"
-ALL_STEPS+=" observing"
-ALL_STEPS+=" science qa export checks"
+# Each drp_qa step (*Qa) follows the step whose products it measures, as soon
+# as it can.
+# (detectorMapQa needs the fiberProfiles, so it follows fiberProfilesQa.)
+ALL_STEPS="repo ingest flat bias dark bootstrap imagePsf detectorMap"
+ALL_STEPS+=" fiberProfiles fiberProfilesQa detectorMapQa measureFiberProfiles fiberNorms fiberNormsQa"
+ALL_STEPS+=" observing observingQa"
+ALL_STEPS+=" science scienceQa export checks"
 # Steps whose failure doesn't stop the run (but makes the final status nonzero)
-NONFATAL_STEPS="measureFiberProfiles qa export"
+NONFATAL_STEPS="detectorMapQa fiberProfilesQa measureFiberProfiles fiberNormsQa observingQa scienceQa export"
 SKIP_STATUS=99  # Exit status a step uses to report that it was skipped
 
 usage() {
@@ -721,16 +725,25 @@ observingVisits() {
     fi
 }
 
-step_observing() {
-    local where config=() args pipeline visits cameraWhere
+# Data selection for the observing step
+observingWhere() {
+    local visits cameraWhere
     if hasStep observing; then
-        where=$(manifest where observing)
+        manifest where observing || return 1
+    else
+        visits=$(observingVisits) || return 1
+        cameraWhere=$(manifest cameraWhere) || return 1
+        echo "instrument = '$INST' AND visit IN ($(joinVisits "$visits")) AND $cameraWhere"
+    fi
+}
+
+step_observing() {
+    local where config=() args pipeline
+    where=$(observingWhere)
+    if hasStep observing; then
         args=$(configArgs observing)
         readLines config "$args"
     else
-        visits=$(observingVisits)
-        cameraWhere=$(manifest cameraWhere)
-        where="instrument = '$INST' AND visit IN ($(joinVisits "$visits")) AND $cameraWhere"
         config=(-c reduceExposure:doApplySkyNorms=False)
     fi
     pipeline=$(pipelineFor observing "$DRP_STELLA_DIR/pipelines/observing.yaml")
@@ -764,49 +777,83 @@ step_science() {
         -d "instrument = '$INST' AND combination = 'object' AND $cameraWhere" "${config[@]}"
 }
 
-# drp_qa: the gated metrics (imageQualityQa, dmLineResiduals) and
-# reductionStats on the science visits and the fiberNorms quartz, plus
-# fiberProfilesQa on the certified fiberProfiles. extractionQa is heavy and
-# produces only plots, and twilightFluxQa needs twilights, so we skip them.
+# drp_qa
 #
-# No visit may be reduced in two of the input collections, or find-first would
-# silently pick one: the default observing step reduces the same visits as the
-# science and fiberNorms steps, so its outputs are included only if the
-# manifest's observing visits are disjoint from those.
+# Each *Qa step measures the products of the step it follows, writing into
+# its own collection ($RERUN/<step>Qa): the gated metrics (imageQualityQa,
+# dmLineResiduals) and reductionStats for the exposures reduced by the
+# fiberNorms, observing and science steps, and for the detectorMap exposures
+# reduced with the new detectorMap, and fiberProfilesQa for the certified
+# fiberProfiles. extractionQa is heavy and
+# produces only plots, and twilightFluxQa needs twilights, so we skip them.
 #
 # The drp_qa tasks log and write nothing on failure, but the quanta succeed,
 # so the checks must test the outputs exist.
-step_qa() {
-    local visits quartz observing inputs cameraWhere first
+
+# Run the per-exposure drp_qa tasks on the outputs of a step
+# Usage: runExposureQa STEP WHERE
+runExposureQa() {
+    local step=$1 where=$2
     [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
-    cleanCollections "$RERUN/qa"
+    cleanCollections "$RERUN/${step}Qa"
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB,$RERUN/$step" -o "$RERUN/${step}Qa" \
+        -p "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats" -d "$where"
+}
 
-    visits=$(manifest visits science)
-    quartz=$(manifest visits fiberNorms)
-    visits="$visits $quartz"
-    inputs="$RAW,$CALIB,$RERUN/science,$RERUN/fiberNorms"
-    if hasStep observing; then
-        observing=$(manifest visits observing)
-        if [[ -z "$(comm -12 <(echo "$visits" | tr ' ' '\n' | sed '/^$/d' | sort -u) \
-                             <(echo "$observing" | tr ' ' '\n' | sed '/^$/d' | sort -u))" ]]; then
-            visits="$visits $observing"
-            inputs="$inputs,$RERUN/observing"
-        else
-            echo "Not including observing outputs in QA: visits overlap with science/fiberNorms"
-        fi
-    fi
-    cameraWhere=$(manifest cameraWhere)
+# Validate the new detectorMap, as drp_qa's 'calib detectorMaps measure' does:
+# reduce the detectorMap exposures against the certified detectorMap_calib,
+# and measure them. imageQualityQa (which drp_qa's gate needs to judge lamp
+# frames) requires the fiberProfiles, so this follows the fiberProfiles step;
+# there are no fiberNorms yet. As drp_qa (and drpActor) for arcs and traces, a
+# failed per-exposure adjustment of the detectorMap isn't fatal: it's recorded
+# in the metadata, which the checks read.
+step_detectorMapQa() {
+    local where
+    [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
+    cleanCollections "$RERUN/detectorMapQa"
+    where=$(manifest where detectorMap)
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMapQa" \
+        -p "$DRP_STELLA_DIR/pipelines/reduceExposure.yaml#isr,cosmicray,reduceExposure" -d "$where" \
+        -c reduceExposure:requireAdjustDetectorMap=False \
+        -c reduceExposure:doApplyFiberNorms=False \
+        -c reduceExposure:doApplySkyNorms=False
+    # Same inputs, so it can extend the output collection
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMapQa" \
+        -p "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats" -d "$where"
+}
 
-    # Same inputs for both, so they can share the output collection
-    run "${PIPETASK[@]}" -i "$inputs" -o "$RERUN/qa" \
-        -p "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats" \
-        -d "instrument = '$INST' AND visit IN ($(joinVisits "$visits")) AND $cameraWhere"
-
-    # fiberProfilesQa measures the certified calibration; the visit just
-    # selects the calib and pfsConfig, so one visit suffices.
-    first=$(manifest visits science | awk '{ print $1 }')
-    run "${PIPETASK[@]}" -i "$inputs" -o "$RERUN/qa" -p "$DRP_QA_DIR/pipelines/fiberProfilesQa.yaml" \
+# fiberProfilesQa measures the certified calibration; the visit just selects
+# the calib and pfsConfig, so one visit suffices.
+step_fiberProfilesQa() {
+    local first cameraWhere
+    [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
+    cleanCollections "$RERUN/fiberProfilesQa"
+    first=$(manifest visits science)
+    first=${first%% *}
+    [[ -n "$first" ]] || die "No science visit to select the fiberProfiles"
+    cameraWhere=$(manifest cameraWhere --step fiberProfiles)
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/fiberProfilesQa" \
+        -p "$DRP_QA_DIR/pipelines/fiberProfilesQa.yaml" \
         -d "instrument = '$INST' AND visit = $first AND $cameraWhere"
+}
+
+step_fiberNormsQa() {
+    local where
+    where=$(manifest where fiberNorms)
+    runExposureQa fiberNorms "$where"
+}
+
+step_observingQa() {
+    local where
+    where=$(observingWhere)
+    runExposureQa observing "$where"
+}
+
+step_scienceQa() {
+    local visits cameraWhere
+    visits=$(manifest visits science)
+    cameraWhere=$(manifest cameraWhere --step science)
+    runExposureQa science "instrument = '$INST' AND visit IN ($(joinVisits "$visits")) AND $cameraWhere"
 }
 
 step_export() {
@@ -877,7 +924,7 @@ summary() {
     done
     if [[ -n "$failed" ]]; then
         echo "FAILED in step '$failed'; see $LOGDIR/$failed.log"
-        echo "Once fixed, resume with: -s $(resumeSteps "$failed")"
+        echo "Once fixed, resume with: -s $(resumeSteps "$failed" "${NONFATAL_FAILED[@]}")"
         [[ $status -ne 0 ]] || status=1
     elif [[ ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
         echo "FAILED in non-fatal step(s): ${NONFATAL_FAILED[*]}"
@@ -893,16 +940,21 @@ summary() {
     exit "$status"
 }
 
-# Comma-separated list of selected steps from the named step on
+# Comma-separated list of selected steps from the named step on, plus any
+# other named steps (e.g., earlier non-fatal steps that failed)
 #
 # The ingest step can't be rerun on its own (it refuses to run once raw data
 # have been ingested), so resuming from it starts from the repo step.
+# Usage: resumeSteps STEP [EXTRA_STEP...]
 resumeSteps() {
     local name found=false result= from=$1
+    shift
+    local extra=" $* "
     [[ "$from" == ingest ]] && from=repo
     for name in $ALL_STEPS; do
         [[ "$name" == "$from" ]] && found=true
-        if $found && { isSelected "$name" || [[ "$name" == "$from" ]]; }; then
+        if { $found && { isSelected "$name" || [[ "$name" == "$from" ]]; }; } || [[ "$extra" == *" $name "* ]]
+        then
             result+="$name,"
         fi
     done

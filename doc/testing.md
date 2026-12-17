@@ -77,13 +77,23 @@ Steps run in this order. Each one can be run on its own with `-s`.
 | `imagePsf` | `fitImagePsf.yaml#fit`, starting from the bootstrap detectorMap, with boxcar extraction (there are no fiberProfiles yet); certify `imagePsf` (used to correct the trace centroids in the detectorMap fit and the reductions) | `$RERUN/imagePsf` |
 | `detectorMap` | `detectorMap.yaml`, starting from the bootstrap; certify `detectorMap_calib` | `$RERUN/detectorMap` |
 | `fiberProfiles` | `defineFiberProfilesInputs.py` + `fitFiberProfiles.yaml`; certify | `$RERUN/fiberProfiles` |
+| `fiberProfilesQa` | drp_qa: `fiberProfilesQa.yaml` on the certified fiberProfiles | `$RERUN/fiberProfilesQa` |
+| `detectorMapQa` | Validates the certified detectorMap, as drp_qa's `calib detectorMaps measure`: reduces the `detectorMap` exposures with it (`reduceExposure.yaml`, no fiberNorms), then `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats`. It needs the fiberProfiles, so it follows them | `$RERUN/detectorMapQa` |
 | `measureFiberProfiles` | Smoke test of `measureFiberProfiles.yaml` on one bright profile exposure (output renamed `fiberProfiles_measured`, never certified) | `$RERUN/measureFiberProfiles` |
 | `fiberNorms` | `fiberNorms.yaml`; certify `fiberNorms_calib` | `$RERUN/fiberNorms` |
+| `fiberNormsQa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the `fiberNorms` exposures | `$RERUN/fiberNormsQa` |
 | `observing` | `observing.yaml` on the manifest's `observing` visits (the quartz and the first science visit; that is also the default if the manifest has no `observing` step) | `$RERUN/observing` |
+| `observingQa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the `observing` exposures | `$RERUN/observingQa` |
 | `science` | `defineCombination.py` + `science.yaml` (to `pfsCoadd`) | `$RERUN/science` |
-| `qa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` and `fiberProfilesQa.yaml` (skipped if drp_qa isn't set up) | `$RERUN/qa` |
+| `scienceQa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the science exposures | `$RERUN/scienceQa` |
 | `export` | `exportPfsProducts.py` of the science products | `$PREFIX/<DIRNAME>_export` (directory) |
 | `checks` | `pfsPipe2dChecks.py run`; its exit status is the test's | `$PREFIX/checks` |
+
+Each drp_qa step (`*Qa`) follows the step whose products it measures as soon
+as it can, so a problem shows up early. They are skipped if drp_qa isn't set
+up. The checks judge each step's measurements separately, so a visit reduced
+by more than one step (e.g., the fiberNorms quartz and the first science visit,
+which the `observing` step also reduces) is judged for each reduction.
 
 Calibs are certified into `PFS/calib` with the manifest's validity window.
 The default rerun is `integration` and the default repo directory is
@@ -92,7 +102,8 @@ The default rerun is `integration` and the default repo directory is
 Each step writes its log to `$PREFIX/logs/<step>.log` and appends a line
 (`STEP START END OK|FAIL|SKIP`) to `$PREFIX/timings.tsv`. At the end the script
 prints a table of step times. If a step fails, it names the step and its log,
-and gives the `-s` list to resume from there.
+and gives the `-s` list to resume from there (including any drp_qa steps that
+failed earlier).
 
 
 ## Running by hand
@@ -106,7 +117,7 @@ setup -jr /path/to/datamodel
 setup -jr /path/to/obs_pfs             # the imagePsf needs drp_stella and obs_pfs with PIPE2D-1823
 setup -jr /path/to/drp_pfs_data
 setup -jr /path/to/drp_stella
-setup -jr /path/to/drp_qa             # optional: without it the qa step and drp_qa checks SKIP
+setup -jr /path/to/drp_qa             # optional: without it the *Qa steps and drp_qa checks SKIP
 setup -jr /path/to/pfs_pipe2d
 setup -jr /path/to/fluxmodeldata      # required (fitFluxReference), e.g. ambre-20230608-small
 ```
@@ -136,7 +147,7 @@ Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
 (fraction of SCIENCE fibers to process), `-s STEPS`, `-T`, `-P` (profile;
 see below).
 
-A failure of `measureFiberProfiles`, `qa` or `export` doesn't stop the run, but
+A failure of `measureFiberProfiles`, a drp_qa step (`*Qa`) or `export` doesn't stop the run, but
 makes the exit status nonzero (and the checks report the failed step).
 
 ### Resuming a failed step
@@ -145,7 +156,7 @@ Fix the problem, then rerun from the failed step, listing it and the steps
 after it, e.g. after a `fiberProfiles` failure:
 
 ```sh
-pfs_integration_test.sh -G -j 4 -s fiberProfiles,measureFiberProfiles,fiberNorms,observing,science,qa,export,checks /path/to/PREFIX
+pfs_integration_test.sh -G -j 4 -s fiberProfiles,fiberProfilesQa,detectorMapQa,measureFiberProfiles,fiberNorms,fiberNormsQa,observing,observingQa,science,scienceQa,export,checks /path/to/PREFIX
 ```
 
 Before a step runs, its own output collections (`$RERUN/<step>` and the runs
@@ -293,7 +304,7 @@ tiers:
 | `completeness` | Every calib certified; every product each step should write, per camera/visit; fiber/target coverage of pfsMerged, pfsCalibrated, pfsCoadd |
 | `sanity` | Pixel checks on pfsMerged, pfsArm, pfsCalibrated, pfsCoadd (unmasked fraction over b+r, finite positive variance, sky, LSF); flux standards fitted by fitFluxReference |
 | `calibQuality` | imagePsf size, and that the detectorMap fit corrected its traces with it; detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening); fiberProfiles coverage; fiberNorms |
-| `drpQa` | drp_qa's own `gate` per image; `reductionStats`; fiberProfilesQa wing excess (WARN at most). SKIP if drp_qa isn't set up |
+| `drpQa` | drp_qa's own `gate` per image of each per-exposure `*Qa` step; `reductionStats`; fiberProfilesQa wing excess (WARN at most); slit offset outliers (per MTP ferrule, drp_qa's `flagOutliers`) of the certified detectorMap. SKIP if drp_qa isn't set up |
 | `performance` | Step status and wall time from `timings.tsv` (total over `maxWallTime` is a WARN); per-task CPU and max RSS |
 | `regression` | Metrics against `checks/baseline.json` |
 

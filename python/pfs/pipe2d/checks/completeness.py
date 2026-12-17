@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator
 
 from . import drpQa
-from .core import Context, Result, Status, Threshold, cameraOf, register
+from .core import EXPOSURE_QA_DATASETS, EXPOSURE_QA_STEPS, Context, Result, Status, Threshold, cameraOf, register
 from .spectra import selectTargets, targetKeys
 
 __all__ = ("Expected", "EXPECTED", "CALIBS")
@@ -44,9 +44,8 @@ class Expected:
         Granularity: ``camera``, ``arm``, ``visit``, ``visitCamera`` or
         ``any`` (at least one dataset).
     visits : `str`, optional
-        Source of the expected visits: a manifest step name, ``observing``
-        or ``qa`` (see `Context.observingVisits` and `Context.qaVisits`).
-        Defaults to ``step``.
+        Source of the expected visits: a manifest step name, or ``observing``
+        (see `Context.observingVisits`). Defaults to ``step``.
     """
 
     step: str
@@ -77,9 +76,15 @@ EXPECTED = (
     Expected("science", "pfsCalibratedLsf", "visit"),
     Expected("science", "pfsCoadd", "any"),
     Expected("science", "pfsCoaddLsf", "any"),
-    Expected("qa", "iqQaMetrics", "visitCamera", "qa"),
-    Expected("qa", "dmLineResidualMetrics", "visitCamera", "qa"),
-    Expected("qa", "reductionStats", "visitCamera", "qa"),
+    # drp_qa: fiberProfilesQa measures the certified fiberProfiles (for one visit)
+    Expected("fiberProfilesQa", "fiberProfilesQaMetrics", "camera", "fiberProfiles"),
+    Expected("fiberProfilesQa", "fiberProfilesQaFibers", "camera", "fiberProfiles"),
+    # drp_qa: each *Qa step measures the exposures reduced by a step
+    *(
+        Expected(qaStep, datasetType, "visitCamera", step)
+        for step, qaStep in EXPOSURE_QA_STEPS.items()
+        for datasetType in EXPOSURE_QA_DATASETS
+    ),
 )
 """Products expected from each step
 
@@ -111,8 +116,6 @@ def _expectedVisits(context: Context, expected: Expected) -> list[int]:
     source = expected.visits or expected.step
     if source == "observing":
         return context.observingVisits()
-    if source == "qa":
-        return context.qaVisits()
     return context.visits(source)
 
 
@@ -161,19 +164,20 @@ def checkProducts(context: Context) -> Iterator[Result]:
     """Check that each step wrote all its expected products
 
     The drp_qa products are skipped if drp_qa isn't available (it is optional,
-    and the integration test script skips its qa step without it).
+    and the integration test script skips its drp_qa steps without it).
     """
     missingSteps: set[str] = set()
     drpQaUnavailable: str | None = None  # Reason drp_qa is unavailable ("" if available)
     for expected in EXPECTED:
         name = f"{expected.step}.{expected.datasetType}"
         source = expected.visits or expected.step
-        if source not in ("observing", "qa") and not context.hasStep(source):
+        if source != "observing" and not context.hasStep(source):
             yield Result(Status.SKIP, f"Step {source!r} is not in the manifest", name=name)
             continue
-        if source == "qa" and drpQaUnavailable is None:
+        isQa = expected.step.endswith("Qa")
+        if isQa and drpQaUnavailable is None:
             drpQaUnavailable = drpQa.loadDrpQa()[1] or ""
-        if source == "qa" and drpQaUnavailable:
+        if isQa and drpQaUnavailable:
             yield Result(Status.SKIP, drpQaUnavailable, name=name)
             continue
         if expected.step in missingSteps:
@@ -206,7 +210,7 @@ def checkProducts(context: Context) -> Iterator[Result]:
             want = set(constraints["visit"])
         elif expected.per == "visitCamera":
             source = expected.visits or expected.step
-            if source in ("observing", "qa"):
+            if source == "observing":
                 want = {(visit, camera) for visit in constraints["visit"] for camera in cameras}
             else:  # The manifest may have different visits for each camera (cameraVisits)
                 want = {

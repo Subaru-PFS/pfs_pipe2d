@@ -8,7 +8,7 @@ database); the values of its RELATIVE checks are recorded as metrics for
 regression against our own baseline.
 
 If drp_qa isn't set up (``DRP_QA_DIR`` unset, in which case the integration
-test script skips its qa step) or can't be imported, these checks are
+test script skips its drp_qa steps) or can't be imported, these checks are
 skipped.
 """
 
@@ -18,12 +18,19 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from .core import Context, Result, Status, register
+from .core import EXPOSURE_QA_STEPS, Context, Result, Status, Threshold, register
 
 __all__ = ("importDrpQa", "loadDrpQa", "readQaTable")
 
 QA_STATUS = {"PASS": Status.PASS, "WARN": Status.WARN, "FAIL": Status.FAIL, "UNKNOWN": Status.SKIP}
 """Mapping of drp_qa verdicts to our statuses"""
+
+SLIT_OFFSET_OUTLIERS = Threshold(warn=2, fail=10)
+"""Number of fibers per camera whose slit offset is an outlier among its MTP
+ferrule (drp_qa's ``flagOutliers``, at 5 robust sigma)
+
+INITIAL VALUE: to be tuned after the first server run.
+"""
 
 REDUCTION_STATS_METRICS = ("reservedXRobustRms", "reservedYRobustRms", "finalChi2", "finalNumLines")
 """``reductionStats`` metrics recorded for regression"""
@@ -36,7 +43,7 @@ def importDrpQa() -> Any:
     -------
     modules : `types.SimpleNamespace`
         With attributes ``readers``, ``gate`` and (if available)
-        ``calibProfiles`` and ``registry``.
+        ``calibProfiles``, ``registry`` and ``slitOffsets``.
 
     Raises
     ------
@@ -47,13 +54,19 @@ def importDrpQa() -> Any:
 
     from pfs.drp.qa.metrics import gate, readers
 
-    modules = SimpleNamespace(gate=gate, readers=readers, calibProfiles=None, registry=None)
+    modules = SimpleNamespace(gate=gate, readers=readers, calibProfiles=None, registry=None, slitOffsets=None)
     try:
         from pfs.drp.qa.comparison import calibProfiles
         from pfs.drp.qa.metrics import registry
 
         modules.calibProfiles = calibProfiles
         modules.registry = registry
+    except ImportError:
+        pass
+    try:
+        from pfs.drp.qa.metrics import slitOffsets
+
+        modules.slitOffsets = slitOffsets
     except ImportError:
         pass
     return modules
@@ -63,7 +76,7 @@ def loadDrpQa() -> tuple[Any | None, str | None]:
     """Load drp_qa, if it is available
 
     drp_qa is optional: it is unavailable if it isn't set up (``DRP_QA_DIR``
-    unset; the integration test script then skips its qa step) or can't be
+    unset; the integration test script then skips its drp_qa steps) or can't be
     imported.
 
     Returns
@@ -84,10 +97,11 @@ def loadDrpQa() -> tuple[Any | None, str | None]:
 
 
 def readQaTable(
-    context: Context, modules: Any, datasetType: str, visits: list[int], collection: str
+    context: Context, modules: Any, datasetType: str, visits: list[int], collections: list[str]
 ) -> Any | None:
     """Read a drp_qa table for some visits, restricted to our cameras
 
+    Each data ID is read from the first of the ``collections`` that has it.
     Returns `None` if there are no datasets.
     """
     try:
@@ -95,7 +109,7 @@ def readQaTable(
             context.butler,
             visits,
             datasetType,
-            collections=[collection],
+            collections=collections,
             instrument=context.instrumentName,
             log=lambda message: None,
         )
@@ -116,56 +130,65 @@ def _sanitize(value: Any) -> str:
 def checkGate(context: Context) -> Iterator[Result]:
     """Judge the drp_qa image-quality and line-residual metrics
 
-    One result per image (visit and camera), using drp_qa's ``gate``. Images
-    that drp_qa can't judge (``UNKNOWN``) are skipped.
+    One result per image (visit and camera) of each per-exposure drp_qa step
+    (`EXPOSURE_QA_STEPS`), using drp_qa's ``gate``. Each step is judged on
+    its own outputs, so a visit reduced by more than one step is judged for
+    each reduction. Images that drp_qa can't judge (``UNKNOWN``) are skipped.
     """
     modules, reason = loadDrpQa()
     if modules is None:
         yield Result(Status.SKIP, reason)
         return
-    visits = context.qaVisits()
-    if not visits:
-        yield Result(Status.SKIP, "No visits for drp_qa")
-        return
-    collection = context.collection("qa")
-    if not context.collectionExists(collection):
-        yield Result(Status.FAIL, f"Collection {collection} not found: qa step not run?")
-        return
-    iq = readQaTable(context, modules, "iqQaMetrics", visits, collection)
-    lines = readQaTable(context, modules, "dmLineResidualMetrics", visits, collection)
-    if iq is None or lines is None:
-        missing = [
-            name for name, table in (("iqQaMetrics", iq), ("dmLineResidualMetrics", lines)) if table is None
-        ]
-        yield Result(Status.FAIL, f"No {' or '.join(missing)} in {collection}")
-        if iq is None and lines is None:
-            return
+    for step, qaStep in EXPOSURE_QA_STEPS.items():
+        if not context.stepRan(step):
+            yield Result(Status.SKIP, f"Step {step!r} is not in the manifest", name=qaStep)
+            continue
+        visits = context.stepVisits(step)
+        if not visits:
+            yield Result(Status.SKIP, f"No visits for {qaStep}", name=qaStep)
+            continue
+        collection = context.collection(qaStep)
+        if not context.collectionExists(collection):
+            yield Result(Status.FAIL, f"Collection {collection} not found: step {qaStep!r} not run?", name=qaStep)
+            continue
+        tables = {
+            name: readQaTable(context, modules, name, visits, [collection])
+            for name in ("iqQaMetrics", "dmLineResidualMetrics")
+        }
+        missing = [name for name, table in tables.items() if table is None]
+        if missing:
+            yield Result(Status.FAIL, f"No {' or '.join(missing)} in {collection}", name=qaStep)
+            if len(missing) == len(tables):
+                continue
+        iq = tables.get("iqQaMetrics")
+        lines = tables.get("dmLineResidualMetrics")
 
-    verdicts = modules.gate.gate(iq=iq, lines=lines, normalValues=None)
-    for row in verdicts.itertuples(index=False):
-        camera = f"{row.arm}{int(row.spectrograph)}"
-        status = QA_STATUS.get(str(row.qaStatus), Status.SKIP)
-        reason = str(row.qaReason) if row.qaReason else ""
-        message = f"{int(row.visit)} {camera} ({row.frameType}): drp_qa {row.qaStatus}"
-        if row.qaDecidedBy:
-            message += f" by {row.qaDecidedBy}"
-        if reason:
-            message += f": {reason}"
-        yield Result(status, message, name=f"{int(row.visit)}.{camera}")
+        verdicts = modules.gate.gate(iq=iq, lines=lines, normalValues=None)
+        for row in verdicts.itertuples(index=False):
+            camera = f"{row.arm}{int(row.spectrograph)}"
+            status = QA_STATUS.get(str(row.qaStatus), Status.SKIP)
+            reason = str(row.qaReason) if row.qaReason else ""
+            message = f"{qaStep} {int(row.visit)} {camera} ({row.frameType}): drp_qa {row.qaStatus}"
+            if row.qaDecidedBy:
+                message += f" by {row.qaDecidedBy}"
+            if reason:
+                message += f": {reason}"
+            yield Result(status, message, name=f"{qaStep}.{int(row.visit)}.{camera}")
 
-    # Record every measurement as a metric
-    judged = modules.gate.judge(modules.gate.measurements(iq, lines), None)
-    for row in judged.itertuples(index=False):
-        components = [
-            "drpQa",
-            str(int(row.visit)),
-            f"{row.arm}{int(row.spectrograph)}",
-            row.check,
-            row.metric,
-        ]
-        if row.part not in (None, "") and not (isinstance(row.part, float) and np.isnan(row.part)):
-            components.append(_sanitize(row.part))
-        context.addMetric(".".join(components), row.value)
+        # Record every measurement as a metric
+        judged = modules.gate.judge(modules.gate.measurements(iq, lines), None)
+        for row in judged.itertuples(index=False):
+            components = [
+                "drpQa",
+                qaStep,
+                str(int(row.visit)),
+                f"{row.arm}{int(row.spectrograph)}",
+                row.check,
+                row.metric,
+            ]
+            if row.part not in (None, "") and not (isinstance(row.part, float) and np.isnan(row.part)):
+                components.append(_sanitize(row.part))
+            context.addMetric(".".join(components), row.value)
 
 
 @register("drpQa", "reductionStats")
@@ -183,11 +206,12 @@ def checkReductionStats(context: Context) -> Iterator[Result]:
     if not visits:
         yield Result(Status.SKIP, "No science visits in manifest")
         return
-    collection = context.collection("qa")
+    qaStep = EXPOSURE_QA_STEPS["science"]
+    collection = context.collection(qaStep)
     if not context.collectionExists(collection):
-        yield Result(Status.FAIL, f"Collection {collection} not found: qa step not run?")
+        yield Result(Status.FAIL, f"Collection {collection} not found: step {qaStep!r} not run?")
         return
-    table = readQaTable(context, modules, "reductionStats", context.qaVisits() or visits, collection)
+    table = readQaTable(context, modules, "reductionStats", visits, [collection])
     if table is None:
         yield Result(Status.FAIL, f"No reductionStats in {collection}")
         return
@@ -227,18 +251,16 @@ def checkFiberProfilesQa(context: Context) -> Iterator[Result]:
     if modules.calibProfiles is None or modules.registry is None:
         yield Result(Status.SKIP, "drp_qa comparison/registry modules not available")
         return
-    visits = context.qaVisits() or context.visits("science")
+    visits = context.visits("science")
     if not visits:
         yield Result(Status.SKIP, "No visits for fiberProfilesQa")
         return
-    collections = [context.collection("qa/fiberProfiles"), context.collection("qa")]
+    collections = [context.collection("fiberProfilesQa")]
     existing = [collection for collection in collections if context.collectionExists(collection)]
     fibers = metrics = None
-    for collection in existing:
-        metrics = readQaTable(context, modules, "fiberProfilesQaMetrics", visits, collection)
-        fibers = readQaTable(context, modules, "fiberProfilesQaFibers", visits, collection)
-        if metrics is not None and fibers is not None:
-            break
+    if existing:
+        metrics = readQaTable(context, modules, "fiberProfilesQaMetrics", visits, existing)
+        fibers = readQaTable(context, modules, "fiberProfilesQaFibers", visits, existing)
     if metrics is None or fibers is None:
         yield Result(Status.SKIP, f"No fiberProfilesQa outputs in {', '.join(collections)}")
         return
@@ -268,3 +290,77 @@ def checkFiberProfilesQa(context: Context) -> Iterator[Result]:
             f"{limits.warn:g} (drp_qa warn {limits.warn:g}, fail {limits.fail:g}; reported as WARN at most)"
         )
         yield Result(status, message, name=camera)
+
+
+def mtpGroups(fiberId: Any) -> list[str]:
+    """Return the MTP ferrule of each fiber (``"?"`` where there's no mapping)
+
+    As drp_qa's ``butlerQueries._mtpGroups``.
+    """
+    from pfs.utils.fiberids import FiberIds
+
+    groups = []
+    for mtpId, _holes, _cobra in FiberIds().fiberIdToMTP(np.asarray(fiberId, dtype=int)):
+        mtpId = str(mtpId)
+        groups.append(mtpId if (mtpId and "None" not in mtpId) else "?")
+    return groups
+
+
+@register("drpQa", "slitOffsets")
+def checkSlitOffsets(context: Context) -> Iterator[Result]:
+    """Check the slit offsets of the certified detectorMap
+
+    A fiber with a bad PSF gets a biased slit offset when the detectorMap is
+    built, which then applies to every reduction. As drp_qa's ``calib
+    detectorMaps report``, we detrend the offsets within each MTP ferrule, flag
+    the outliers (drp_qa's ``flagOutliers``), and count them per camera.
+    """
+    modules, reason = loadDrpQa()
+    if modules is None:
+        yield Result(Status.SKIP, reason)
+        return
+    if modules.slitOffsets is None:
+        yield Result(Status.SKIP, "drp_qa slit offset module not available")
+        return
+    if not context.hasStep("detectorMap"):
+        yield Result(Status.SKIP, "No detectorMap step in manifest")
+        return
+    threshold = context.threshold("slitOffsetOutliers", SLIT_OFFSET_OUTLIERS)
+    for camera in context.stepCameras("detectorMap"):
+        arm, spectrograph = camera[0], int(camera[1:])
+        refs = context.query(
+            "detectorMap_calib", context.calib, findFirst=False, arm=arm, spectrograph=spectrograph
+        )
+        if not refs:
+            yield Result(Status.FAIL, f"No detectorMap_calib certified for {camera}", name=camera)
+            continue
+        if len(refs) > 1:
+            yield Result(
+                Status.FAIL, f"{len(refs)} detectorMap_calib certified for {camera}: which?", name=camera
+            )
+            continue
+        detectorMap = context.get(refs[0])
+        fiberId = np.asarray(detectorMap.fiberId, dtype=int)
+        groups = np.asarray(mtpGroups(fiberId))
+        residuals = modules.slitOffsets.slitOffsetResiduals(
+            fiberId,
+            detectorMap.getSpatialOffsets(),
+            detectorMap.getSpectralOffsets(),
+            groups,
+            select=groups != "?",
+        )
+        flagged = modules.slitOffsets.flagOutliers(residuals)
+        summary = modules.slitOffsets.offsetSummary(flagged)
+        for key in ("nSlitOffsetOutliers", "maxSpatialResid", "maxSpectralResid", "spatialScale", "spectralScale"):
+            context.addMetric(f"drpQa.slitOffsets.{camera}.{key}", summary[key])
+        number = summary["nSlitOffsetOutliers"]
+        message = threshold.describe(number, f"detectorMap {camera} slit offset outliers")
+        if number:
+            outliers = flagged[flagged["outlier"]]["fiberId"].astype(int).tolist()
+            message += f": fiberId {', '.join(str(ff) for ff in outliers[:10])}"
+            if len(outliers) > 10:
+                message += ", ..."
+        message += (
+            f"; robust scale spatial {summary['spatialScale']:.3g}, spectral {summary['spectralScale']:.3g} pix"
+        )
+        yield Result(threshold.status(number), message, name=camera)

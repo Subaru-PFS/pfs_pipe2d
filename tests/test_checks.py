@@ -22,7 +22,16 @@ from lsst.daf.butler import CollectionType, MissingCollectionError, MissingDatas
 from pfs.datamodel.masks import MaskHelper
 from pfs.pipe2d.checks import drpQa
 from pfs.pipe2d.checks.cli import main
-from pfs.pipe2d.checks.core import REGISTRY, Context, Registration, Result, Status, Threshold, runChecks
+from pfs.pipe2d.checks.core import (
+    EXPOSURE_QA_STEPS,
+    REGISTRY,
+    Context,
+    Registration,
+    Result,
+    Status,
+    Threshold,
+    runChecks,
+)
 from pfs.pipe2d.checks.performance import readTimings, selectRuns
 from pfs.pipe2d.checks.regression import compareMetric, defaultTolerance, updateBaseline
 from pfs.pipe2d.checks.report import overallStatus, writeOutputs
@@ -331,6 +340,25 @@ def lineRow(visit, arm, spectrograph, value=0.1, science=True):
     )
 
 
+class FakeDetectorMap:
+    """Stand-in for a detectorMap, with slit offsets
+
+    The offsets are smooth, except for the ``outliers`` (fiberIds).
+    """
+
+    def __init__(self, outliers=()):
+        self.fiberId = np.arange(1, 61)
+        self.spatial = 0.001 * np.sin(self.fiberId)
+        self.spectral = 0.001 * np.cos(self.fiberId)
+        self.spatial[np.isin(self.fiberId, outliers)] += 0.5
+
+    def getSpatialOffsets(self):
+        return self.spatial
+
+    def getSpectralOffsets(self):
+        return self.spectral
+
+
 class FakePsf:
     """Stand-in for `lsst.afw.detection.Psf`, with a size"""
 
@@ -373,7 +401,11 @@ class World:
             "fiberNorms",
             "observing",
             "science",
-            "qa",
+            "fiberProfilesQa",
+            "detectorMapQa",
+            "fiberNormsQa",
+            "observingQa",
+            "scienceQa",
         )
         for step in steps:
             butler.addRun(stepRun(step))
@@ -388,8 +420,9 @@ class World:
         for camera in CAMERAS:
             arm, spectrograph = camera[0], int(camera[1])
             cam = dict(arm=arm, spectrograph=spectrograph)
-            for datasetType in ("bias", "dark", "fiberFlat", "detectorMap_bootstrap", "detectorMap_calib"):
+            for datasetType in ("bias", "dark", "fiberFlat", "detectorMap_bootstrap"):
                 butler.put(object(), datasetType, calibRun, **cam)
+            butler.put(FakeDetectorMap(), "detectorMap_calib", calibRun, **cam)
             profiles = SimpleNamespace(fiberId=FIBER_ID[:21])
             butler.put(profiles, "fiberProfiles", calibRun, **cam)
             butler.put(object(), "bias", stepRun("bias"), **cam)
@@ -423,33 +456,27 @@ class World:
                     "quantum": quantum(),
                 }
                 butler.put(adjust, "reduceExposure_metadata", stepRun("science"), visit=visit, **cam)
-            for visit in SCIENCE_VISITS + FIBERNORMS_VISITS:
-                science = visit in SCIENCE_VISITS
-                butler.put(
-                    pd.DataFrame([iqRow(visit, arm, spectrograph, science)]),
-                    "iqQaMetrics",
-                    stepRun("qa"),
-                    visit=visit,
-                    **cam,
-                )
-                butler.put(
-                    pd.DataFrame([lineRow(visit, arm, spectrograph, science=science)]),
-                    "dmLineResidualMetrics",
-                    stepRun("qa"),
-                    visit=visit,
-                    **cam,
-                )
-                stats = pd.DataFrame(
-                    dict(
-                        visit=visit,
-                        arm=arm,
-                        spectrograph=spectrograph,
-                        amplifier="",
-                        metric=["reductionStage", "reservedXRobustRms"],
-                        value=[2.0, 0.02],
-                    )
-                )
-                butler.put(stats, "reductionStats", stepRun("qa"), visit=visit, **cam)
+            self.putFiberProfilesQa(SCIENCE_VISITS[0], arm, spectrograph)
+            adjust = {
+                "reduceExposure": {"detectorMapAdjustment": "applied"},
+                "reduceExposure:adjustDetectorMap": dict(
+                    reservedXRobustRms=0.02,
+                    reservedYRobustRms=0.02,
+                    reservedXSoften=0.005,
+                    reservedYSoften=0.005,
+                ),
+            }
+            for visit in DETECTORMAP_VISITS:
+                butler.put(adjust, "reduceExposure_metadata", stepRun("detectorMapQa"), visit=visit, **cam)
+            qaVisits = dict(
+                detectorMapQa=DETECTORMAP_VISITS,
+                scienceQa=SCIENCE_VISITS,
+                observingQa=OBSERVING_VISITS,
+                fiberNormsQa=FIBERNORMS_VISITS,
+            )
+            for qaStep, visits in qaVisits.items():
+                for visit in visits:
+                    self.putExposureQa(qaStep, visit, arm, spectrograph)
         for arm in ("b", "r"):
             norms = SimpleNamespace(fiberId=FIBER_ID.copy(), values=np.ones((len(FIBER_ID), 50)))
             butler.put(norms, "fiberNorms_calib", calibRun, arm=arm)
@@ -468,6 +495,58 @@ class World:
         coaddId = dict(combination="object", cat_id=1, obj_group=1)
         butler.put(makeTargetSpectra(GOOD_FIBERS), "pfsCoadd", stepRun("science"), **coaddId)
         butler.put(object(), "pfsCoaddLsf", stepRun("science"), **coaddId)
+
+    def putFiberProfilesQa(self, visit, arm, spectrograph):
+        """Put the outputs of drp_qa's fiberProfilesQa"""
+        cam = dict(arm=arm, spectrograph=spectrograph)
+        run = stepRun("fiberProfilesQa")
+        values = dict(nProfiles=21.0, nMissing=0.0, medProfileFwhm=2.5, medWingFrac=0.05)
+        metrics = pd.DataFrame(
+            dict(
+                visit=visit,
+                arm=arm,
+                spectrograph=spectrograph,
+                calibVisit0=1,
+                metric=list(values),
+                value=list(values.values()),
+            )
+        )
+        self.butler.put(metrics, "fiberProfilesQaMetrics", run, visit=visit, **cam)
+        fibers = pd.DataFrame(
+            dict(
+                visit=visit,
+                arm=arm,
+                spectrograph=spectrograph,
+                fiberId=FIBER_ID[:21],
+                wingExcess=0.01,
+                wingFrac=0.05,
+                fwhm=2.5,
+                replaced=False,
+                donors="",
+            )
+        )
+        self.butler.put(fibers, "fiberProfilesQaFibers", run, visit=visit, **cam)
+
+    def putExposureQa(self, qaStep, visit, arm, spectrograph):
+        """Put the outputs of the per-exposure drp_qa tasks"""
+        cam = dict(arm=arm, spectrograph=spectrograph)
+        science = visit in SCIENCE_VISITS
+        run = stepRun(qaStep)
+        iq = pd.DataFrame([iqRow(visit, arm, spectrograph, science)])
+        self.butler.put(iq, "iqQaMetrics", run, visit=visit, **cam)
+        lines = pd.DataFrame([lineRow(visit, arm, spectrograph, science=science)])
+        self.butler.put(lines, "dmLineResidualMetrics", run, visit=visit, **cam)
+        stats = pd.DataFrame(
+            dict(
+                visit=visit,
+                arm=arm,
+                spectrograph=spectrograph,
+                amplifier="",
+                metric=["reductionStage", "reservedXRobustRms"],
+                value=[2.0, 0.02],
+            )
+        )
+        self.butler.put(stats, "reductionStats", run, visit=visit, **cam)
 
     def _matches(self, ref, datasetType, step, dataId):
         if ref.datasetType != datasetType:
@@ -549,9 +628,9 @@ def testAllPass(manifest, world, timings):
     assert problems(results) == []
     tiers = {result.tier for result in results}
     assert tiers == {"completeness", "sanity", "calibQuality", "drpQa", "performance", "regression"}
-    # Regression is skipped (no baseline: calibration mode); fiberProfilesQa isn't available
+    # Regression is skipped (no baseline: calibration mode)
     skipped = {result.id for result in results if result.status == Status.SKIP}
-    assert skipped == {"regression.baseline", "drpQa.fiberProfiles"}
+    assert skipped == {"regression.baseline"}
     assert overallStatus(results) == Status.PASS
     # Metrics recorded
     metrics = context.metrics
@@ -559,9 +638,10 @@ def testAllPass(manifest, world, timings):
     assert metrics["calibQuality.detectorMap.b1.reservedYRobustRms"] == pytest.approx(0.01)
     assert metrics["completeness.coverage.pfsCoadd"] == 1.0
     assert metrics["sanity.fluxCalibration.20.numFluxStdFitted"] == 12
-    assert "drpQa.20.b1.skyOffset.medianDeltaX.x" in metrics or any(
-        name.startswith("drpQa.20.b1.skyOffset.medianDeltaX") for name in metrics
-    )
+    assert any(name.startswith("drpQa.scienceQa.20.b1.skyOffset.medianDeltaX") for name in metrics)
+    assert any(name.startswith("drpQa.observingQa.20.b1.skyOffset.medianDeltaX") for name in metrics)
+    assert any(name.startswith("drpQa.detectorMapQa.10.b1.") for name in metrics)
+    assert metrics["drpQa.slitOffsets.b1.nSlitOffsetOutliers"] == 0
     # Per-step totals only: per-task statistics are too noisy for regression
     assert metrics["perf.task.science.cpu"] == pytest.approx(50.0)  # isr + 4 reduceExposure
     assert metrics["perf.task.science.maxRssMB"] == pytest.approx(1.0e9 / 1024**2)
@@ -573,14 +653,18 @@ def testCompletenessMissing(manifest, world):
     world.butler.remove("pfsCoadd")
     world.butler.remove("fiberNorms_calib", arm="r")
     world.butler.remove("iqQaMetrics", visit=21, arm="r")
+    world.butler.remove("reductionStats", visit=10, arm="b")  # In fiberNormsQa and observingQa
     world.butler.remove("centroids", visit=11)
     context = makeContext(manifest, world.butler)
     results = runChecks(context, tiers=["completeness"])
     assert statusOf(results, "completeness.calibs.fiberNorms_calib") == Status.FAIL
     assert statusOf(results, "completeness.calibs.bias") == Status.PASS
     assert statusOf(results, "completeness.products.science.pfsCoadd") == Status.FAIL
-    assert statusOf(results, "completeness.products.qa.iqQaMetrics") == Status.FAIL
-    assert "(21, 'r1')" in resultsById(results)["completeness.products.qa.iqQaMetrics"].message
+    assert statusOf(results, "completeness.products.scienceQa.iqQaMetrics") == Status.FAIL
+    assert "(21, 'r1')" in resultsById(results)["completeness.products.scienceQa.iqQaMetrics"].message
+    assert statusOf(results, "completeness.products.observingQa.iqQaMetrics") == Status.PASS
+    assert statusOf(results, "completeness.products.fiberNormsQa.reductionStats") == Status.FAIL
+    assert statusOf(results, "completeness.products.fiberNormsQa.iqQaMetrics") == Status.PASS
     assert statusOf(results, "completeness.products.detectorMap.centroids") == Status.FAIL
     assert statusOf(results, "completeness.products.detectorMap.detectorMap_candidate") == Status.PASS
     assert statusOf(results, "completeness.coverage.pfsCoadd") == Status.FAIL
@@ -597,13 +681,15 @@ def testCompletenessNoDrpQa(manifest, world, monkeypatch, how):
         monkeypatch.setattr(drpQa, "importDrpQa", fail)
     else:
         monkeypatch.delenv("DRP_QA_DIR", raising=False)
-    del world.butler.collectionInfo[f"{RERUN}/qa"]  # The script skips the qa step
+    for qaStep in EXPOSURE_QA_STEPS.values():
+        del world.butler.collectionInfo[f"{RERUN}/{qaStep}"]  # The script skips the drp_qa steps
     results = runChecks(makeContext(manifest, world.butler), tiers=["completeness", "drpQa"])
     assert problems(results) == []
-    for name in ("iqQaMetrics", "dmLineResidualMetrics", "reductionStats"):
-        result = resultsById(results)[f"completeness.products.qa.{name}"]
-        assert result.status == Status.SKIP
-        assert "drp_qa not available" in result.message
+    for qaStep in EXPOSURE_QA_STEPS.values():
+        for name in ("iqQaMetrics", "dmLineResidualMetrics", "reductionStats"):
+            result = resultsById(results)[f"completeness.products.{qaStep}.{name}"]
+            assert result.status == Status.SKIP
+            assert "drp_qa not available" in result.message
     assert statusOf(results, "drpQa.gate") == Status.SKIP
     assert statusOf(results, "completeness.products.science.pfsCoadd") == Status.PASS
 
@@ -612,7 +698,7 @@ def testCompletenessMissingStep(manifest, world):
     """A step whose collection is missing gives a single FAIL"""
     del world.butler.collectionInfo[f"{RERUN}/observing"]
     results = runChecks(makeContext(manifest, world.butler), tiers=["completeness"])
-    observing = [result for result in results if ".observing" in result.id]
+    observing = [result for result in results if result.id.split(".")[2] == "observing"]
     assert len(observing) == 1
     assert observing[0].status == Status.FAIL
     assert "not run" in observing[0].message
@@ -695,23 +781,27 @@ def testDrpQa(manifest, world):
     stats.loc[stats["metric"] == "reductionStage", "value"] = 1.0
     world.replace(stats, "reductionStats", visit=21, arm="r")
     results = runChecks(makeContext(manifest, world.butler), tiers=["drpQa"])
-    assert statusOf(results, "drpQa.gate.20.r1") == Status.FAIL
-    assert "skyOffset" in resultsById(results)["drpQa.gate.20.r1"].message
-    assert statusOf(results, "drpQa.gate.21.b1") == Status.WARN
-    assert statusOf(results, "drpQa.gate.20.b1") == Status.PASS
+    assert statusOf(results, "drpQa.gate.scienceQa.20.r1") == Status.FAIL
+    assert "skyOffset" in resultsById(results)["drpQa.gate.scienceQa.20.r1"].message
+    assert statusOf(results, "drpQa.gate.scienceQa.21.b1") == Status.WARN
+    assert statusOf(results, "drpQa.gate.scienceQa.20.b1") == Status.PASS
     assert statusOf(results, "drpQa.reductionStats.21.r1") == Status.FAIL
     assert statusOf(results, "drpQa.reductionStats.20.r1") == Status.PASS
 
 
 def testDrpQaMissingCollection(manifest, world):
-    """A missing qa collection gives clear FAILs, not exceptions"""
-    del world.butler.collectionInfo[f"{RERUN}/qa"]
+    """Missing drp_qa collections give clear FAILs, not exceptions"""
+    for qaStep in EXPOSURE_QA_STEPS.values():
+        del world.butler.collectionInfo[f"{RERUN}/{qaStep}"]
     results = runChecks(makeContext(manifest, world.butler), tiers=["drpQa"])
-    for resultId in ("drpQa.gate", "drpQa.reductionStats"):
-        result = resultsById(results)[resultId]
+    for qaStep in EXPOSURE_QA_STEPS.values():
+        result = resultsById(results)[f"drpQa.gate.{qaStep}"]
         assert result.status == Status.FAIL
-        assert "not found: qa step not run?" in result.message
-    assert statusOf(results, "drpQa.fiberProfiles") == Status.SKIP
+        assert f"step {qaStep!r} not run?" in result.message
+    result = resultsById(results)["drpQa.reductionStats"]
+    assert result.status == Status.FAIL
+    assert "not found: step 'scienceQa' not run?" in result.message
+    assert statusOf(results, "drpQa.fiberProfiles.b1") == Status.PASS  # Its own collection is there
 
 
 def testDrpQaUnavailable(manifest, world, monkeypatch):
@@ -731,19 +821,19 @@ def testPerformance(manifest, world, tmp_path):
     path = tmp_path / "timings.tsv"
     path.write_text(
         "bias\t0\t600\tOK\ndark\t600\t900\tFAIL\ndark\t600\t1200\tOK\nscience\t1200\t1300\tFAIL\n"
-        "qa\t1300\t1300\tSKIP\n"
+        "scienceQa\t1300\t1300\tSKIP\n"
     )
     results = runChecks(makeContext(manifest, world.butler, timings=str(path)), tiers=["performance"])
     assert statusOf(results, "performance.wallTime.total") == Status.WARN  # 1300 > 1000
     assert statusOf(results, "performance.wallTime.science") == Status.FAIL
     assert "performance.wallTime.dark" not in resultsById(results)  # Rerun succeeded
-    assert statusOf(results, "performance.wallTime.qa") == Status.WARN
+    assert statusOf(results, "performance.wallTime.scienceQa") == Status.WARN
     assert statusOf(results, "performance.tasks.science") == Status.PASS
 
 
 def testSelectRuns():
     """All the RUNs of the latest execution of a step are selected"""
-    runs = [f"{RERUN}/qa/20260101T000{ii}00Z" for ii in range(4)]  # 00:00, 00:01, 00:02, 00:03
+    runs = [f"{RERUN}/scienceQa/20260101T000{ii}00Z" for ii in range(4)]  # 00:00, 00:01, 00:02, 00:03
     start = 1767225660.0  # 2026-01-01T00:01:00Z
     assert selectRuns(list(reversed(runs))) == runs
     assert selectRuns(runs, start) == runs[1:]
@@ -755,24 +845,24 @@ def testSelectRuns():
 def testPerformanceMultipleRuns(manifest, world, tmp_path):
     """Tasks from every RUN of the latest execution of a step are measured
 
-    The qa step runs two pipelines into the same output collection.
+    A step may run several pipelines into the same output collection.
     """
-    second = f"{RERUN}/qa/20260101T000100Z"
+    second = f"{RERUN}/scienceQa/20260101T000100Z"
     world.butler.put({"quantum": quantum(rss=2.0e9)}, "fiberProfilesQa_metadata", second, visit=20)
-    stale = f"{RERUN}/qa/20251231T000000Z"  # From an earlier execution of the step
+    stale = f"{RERUN}/scienceQa/20251231T000000Z"  # From an earlier execution of the step
     world.butler.put({"quantum": quantum(end=50.0)}, "reductionStats_metadata", stale, visit=20)
     path = tmp_path / "timings.tsv"
-    path.write_text("qa\t1767225600\t1767225700\tOK\n")  # 2026-01-01T00:00:00Z
+    path.write_text("scienceQa\t1767225600\t1767225700\tOK\n")  # 2026-01-01T00:00:00Z
     context = makeContext(manifest, world.butler, timings=str(path))
     results = runChecks(context, tiers=["performance"], pattern="*tasks")
-    details = resultsById(results)["performance.tasks.qa"].details
+    details = resultsById(results)["performance.tasks.scienceQa"].details
     assert set(details) == {"isr", "fiberProfilesQa"}
-    assert context.metrics["perf.task.qa.cpu"] == pytest.approx(20.0)
-    assert context.metrics["perf.task.qa.maxRssMB"] == pytest.approx(2.0e9 / 1024**2)
+    assert context.metrics["perf.task.scienceQa.cpu"] == pytest.approx(20.0)
+    assert context.metrics["perf.task.scienceQa.maxRssMB"] == pytest.approx(2.0e9 / 1024**2)
     # Without timings, every RUN is used
     context = makeContext(manifest, world.butler)
     results = runChecks(context, tiers=["performance"], pattern="*tasks")
-    assert set(resultsById(results)["performance.tasks.qa"].details) == {
+    assert set(resultsById(results)["performance.tasks.scienceQa"].details) == {
         "isr",
         "fiberProfilesQa",
         "reductionStats",
@@ -1042,3 +1132,61 @@ def testImagePsfCompleteness(manifest, world):
     results = runChecks(makeContext(manifest, world.butler), tiers=["completeness"])
     assert statusOf(results, "completeness.calibs.imagePsf") == Status.FAIL
     assert statusOf(results, "completeness.products.imagePsf.imagePsf_candidate") == Status.PASS
+
+
+def testDrpQaPerStep(manifest, world):
+    """Each drp_qa step is judged on its own outputs
+
+    The first science visit is reduced by both the observing and science
+    steps: a problem in either reduction is reported.
+    """
+    bad = pd.DataFrame([lineRow(20, "r", 1, value=1.5)])
+    world.replace(bad, "dmLineResidualMetrics", step="observingQa", visit=20, arm="r")
+    results = runChecks(makeContext(manifest, world.butler), tiers=["drpQa"], pattern="drpQa.gate")
+    assert statusOf(results, "drpQa.gate.observingQa.20.r1") == Status.FAIL
+    assert statusOf(results, "drpQa.gate.scienceQa.20.r1") == Status.PASS
+    # The detectorMap exposures, reduced with the new detectorMap
+    assert statusOf(results, "drpQa.gate.detectorMapQa.10.b1") == Status.PASS
+    # A missing collection fails just that step
+    del world.butler.collectionInfo[f"{RERUN}/fiberNormsQa"]
+    results = runChecks(makeContext(manifest, world.butler), tiers=["drpQa"], pattern="drpQa.gate")
+    assert statusOf(results, "drpQa.gate.fiberNormsQa") == Status.FAIL
+    assert statusOf(results, "drpQa.gate.scienceQa.20.b1") == Status.PASS
+
+
+@pytest.mark.parametrize("outliers, status", [((), Status.PASS), ((5, 17, 33), Status.WARN)])
+def testSlitOffsets(manifest, world, outliers, status):
+    """Outliers in the slit offsets of the certified detectorMap are counted"""
+    world.replace(FakeDetectorMap(outliers), "detectorMap_calib", arm="b")
+    context = makeContext(manifest, world.butler)
+    results = runChecks(context, tiers=["drpQa"], pattern="drpQa.slitOffsets")
+    assert statusOf(results, "drpQa.slitOffsets.b1") == status
+    assert statusOf(results, "drpQa.slitOffsets.r1") == Status.PASS
+    assert context.metrics["drpQa.slitOffsets.b1.nSlitOffsetOutliers"] == len(outliers)
+    if outliers:
+        assert "fiberId 5, 17, 33" in resultsById(results)["drpQa.slitOffsets.b1"].message
+
+
+def testFiberProfilesQaMissing(manifest, world):
+    """fiberProfilesQa outputs that weren't written are a completeness FAIL"""
+    world.butler.remove("fiberProfilesQaMetrics", arm="r")
+    results = runChecks(makeContext(manifest, world.butler), tiers=["completeness"])
+    result = resultsById(results)["completeness.products.fiberProfilesQa.fiberProfilesQaMetrics"]
+    assert result.status == Status.FAIL
+    assert "r1" in result.message
+    assert statusOf(results, "completeness.products.fiberProfilesQa.fiberProfilesQaFibers") == Status.PASS
+
+
+def testDetectorMapValidation(manifest, world):
+    """The adjustments of the detectorMap exposures to the new detectorMap are checked"""
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert problems(results) == []
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.softenY") == Status.PASS
+    failed = {"reduceExposure": {"detectorMapAdjustment": "failed"}}
+    world.replace(failed, "reduceExposure_metadata", step="detectorMapQa", visit=11, arm="r")
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert statusOf(results, "calibQuality.detectorMapValidation.11.r1") == Status.WARN
+    # Without drp_qa, the step doesn't run
+    del world.butler.collectionInfo[f"{RERUN}/detectorMapQa"]
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert statusOf(results, "calibQuality.detectorMapValidation") == Status.SKIP
