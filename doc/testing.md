@@ -133,7 +133,8 @@ pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
 
 Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
 `-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-f FRACTION`
-(fraction of SCIENCE fibers to process), `-s STEPS`, `-T`.
+(fraction of SCIENCE fibers to process), `-s STEPS`, `-T`, `-P` (profile;
+see below).
 
 A failure of `measureFiberProfiles`, `qa` or `export` doesn't stop the run, but
 makes the exit status nonzero (and the checks report the failed step).
@@ -161,6 +162,43 @@ You can also rerun the checks alone, without touching the repo:
 pfsPipe2dChecks.py run PREFIX/INTEGRATION --manifest $DRP_STELLA_DATA_DIR/manifest.yaml \
     --rerun integration --outdir /tmp/checks --timings PREFIX/timings.tsv
 ```
+
+### Profiling
+
+`-P` profiles every Python process (including the process that `pipetask`
+spawns for each quantum) with a simple wall-clock sampler
+(`pfs.pipe2d.sampler`). We don't use cProfile (or `pipetask --profile`):
+on Python 3.12 and 3.13 it loses the callers of pybind11 methods, so the
+time spent in functions like `run` goes unattributed.
+
+```sh
+pfs_integration_test.sh -G -P -j 4 /path/to/PREFIX
+```
+
+Each step's profiles go in `PREFIX/profile/STEP` (replaced when the step is
+rerun; a run that includes the `repo` step starts afresh): one file of "collapsed"
+stacks per process (viewable with, e.g., speedscope or `flamegraph.pl`). At the
+end, `PREFIX/profile/report.txt` summarizes them: time per step, then for each
+step the time per task, and the top functions (inclusive and exclusive) and
+lines. To summarize again, or for a single task:
+
+```sh
+pfsProfileReport.py PREFIX/profile --label FitImagePsfTask
+```
+
+Notes:
+
+- Times are summed over processes, so with `-j` they add up to more than the
+  elapsed time. Idle processes count too (e.g., the `pipetask` parent waiting
+  for its children); each process is labelled (by task, or by program), so
+  they're easy to tell apart.
+- Only the main thread is sampled. While a C++ call holds the GIL, the
+  sampler can't run; that time goes to the stack when the sampler next runs.
+- The sampler starts from a `usercustomize` module in
+  `$PFS_PIPE2D_DIR/etc/profiling`, put on the `PYTHONPATH`; user site
+  customization must be enabled (no `PYTHONNOUSERSITE`). To profile anything
+  else: `PYTHONPATH=$PFS_PIPE2D_DIR/etc/profiling:$PYTHONPATH
+  PFS_PIPE2D_PROFILE=/path/to/profiles COMMAND`.
 
 
 ## Jenkins

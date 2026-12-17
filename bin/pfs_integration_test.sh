@@ -48,7 +48,7 @@ usage() {
 Exercise the PFS 2D pipeline code on real data
 
 Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
-          [-f FRACTION] [-s STEPS] [-T] PREFIX
+          [-f FRACTION] [-s STEPS] [-T] [-P] PREFIX
 
     -b BRANCH   : branch of drp_stella_data to use (default: master)
     -r RERUN    : rerun name to use (default: 'integration')
@@ -67,6 +67,9 @@ Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
                   (a failure of ${NONFATAL_STEPS// /, } doesn't stop the run,
                   but makes the exit status nonzero)
     -T          : don't run the checks
+    -P          : profile the Python processes with a wall-clock sampler
+                  (profiles in PREFIX/profile/STEP; summary in
+                  PREFIX/profile/report.txt)
     PREFIX      : directory under which to operate
 EOF
     exit 1
@@ -91,7 +94,8 @@ MANIFEST=  # Manifest file
 STEPS=  # Steps to run (comma-separated)
 DO_CHECKS=true  # Run the checks?
 FIBER_FRACTION=  # Fraction of SCIENCE fibers to keep (default from the manifest)
-while getopts ":b:c:d:f:Ghj:m:r:s:T" opt; do
+PROFILE=false  # Profile the Python processes?
+while getopts ":b:c:d:f:Ghj:m:Pr:s:T" opt; do
     case "${opt}" in
         b)
             BRANCH=${OPTARG}
@@ -114,6 +118,9 @@ while getopts ":b:c:d:f:Ghj:m:r:s:T" opt; do
             ;;
         m)
             MANIFEST=${OPTARG}
+            ;;
+        P)
+            PROFILE=true
             ;;
         r)
             RERUN=${OPTARG}
@@ -174,6 +181,7 @@ fi
 requiredCommands() {
     local name
     echo butler pipetask pfsManifest.py
+    $PROFILE && echo pfsProfileReport.py
     for name in $ALL_STEPS; do
         isSelected "$name" || continue
         case $name in
@@ -204,6 +212,7 @@ else
 fi
 EXPORT="${DATASTORE}_export"
 LOGDIR="$PREFIX/logs"
+PROFILE_DIR="$PREFIX/profile"
 TIMINGS="$PREFIX/timings.tsv"
 
 # Get the data
@@ -854,6 +863,14 @@ summary() {
         fi
     done
     printf '%-21s %8d\n' TOTAL "$total"
+    if $PROFILE && [[ -d "$PROFILE_DIR" ]]; then
+        unset PFS_PIPE2D_PROFILE
+        if pfsProfileReport.py "$PROFILE_DIR" > "$PROFILE_DIR/report.txt"; then
+            echo "Profile summary in $PROFILE_DIR/report.txt"
+        else
+            warn "Unable to summarize the profiles in $PROFILE_DIR"
+        fi
+    fi
     echo "Elapsed: $(($(date +%s) - START_TIME)) seconds; timings in $TIMINGS"
     for name in "${NONFATAL_FAILED[@]}"; do
         echo "Non-fatal step '$name' FAILED; see $LOGDIR/$name.log"
@@ -899,6 +916,15 @@ if isSelected repo && [[ -e "$TIMINGS" ]]; then
     mv "$TIMINGS" "$TIMINGS.prev"
 fi
 mkdir -p "$LOGDIR"
+if $PROFILE; then
+    # Python imports usercustomize at startup, if user site customization is enabled
+    python -c 'import site, sys; sys.exit(not site.ENABLE_USER_SITE)' ||
+        die "Can't profile: Python user site customization is disabled (PYTHONNOUSERSITE or -s?)"
+    export PYTHONPATH="${PFS_PIPE2D_DIR:?pfs_pipe2d is not set up}/etc/profiling${PYTHONPATH:+:$PYTHONPATH}"
+    # A fresh run starts with no profiles; otherwise keep those of steps not rerun
+    isSelected repo && rm -rf "${PROFILE_DIR:?}"
+    mkdir -p "$PROFILE_DIR"
+fi
 
 for name in $ALL_STEPS; do
     isSelected "$name" || continue
@@ -906,6 +932,10 @@ for name in $ALL_STEPS; do
     echo "==================== $(date '+%Y-%m-%d %H:%M:%S') START $name ===================="
     CURRENT_STEP=$name
     CURRENT_START=$(date +%s)
+    if $PROFILE; then
+        rm -rf "${PROFILE_DIR:?}/$name"
+        export PFS_PIPE2D_PROFILE="$PROFILE_DIR/$name"
+    fi
     # Run in a subshell, so 'set -e' applies inside the step (it wouldn't in
     # a conditional context).
     set +e

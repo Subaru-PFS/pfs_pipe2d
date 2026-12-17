@@ -9,3 +9,4 @@ bin/generateChangelog.py
 bin/pfsManifest.py
 bin/pfsPipe2dChecks.py
 bin/pfsTrimFibers.py
+bin/pfsProfileReport.py
