@@ -49,12 +49,12 @@ steps:
       m3: ["bootstrap:spectralOffset=9"]
       n1: ["bootstrap:spectralOffset=28"]
       n3: ["bootstrap:spectralOffset=-1"]
-  imagePsf:                     # sparse (one MOD4 group lit) Ne arcs; dense HgCd for b
-    cameraVisits:
-      b: [149263, 148321]
+  imagePsf:                     # sparse ("shaka") Ne arcs, plus dense arcs where Ne has few lines
+    cameraVisits:               # (as for the Run 30 fit; drp_doc detectorMaps/fitImagePsf.rst)
+      b: [149263, 148322]           # + HgCd for the blue end
       r: [149263]
       m: [149881]
-      n: [149263]
+      n: [149263, 148313, 148316]   # + Ar for 1047-1250 nm, Xe for the blue end
   detectorMap:                  # quartz trace + one exposure per lamp: Ar, Xe, Kr, HgCd, Ne
     visits: [148302, 148312, 148315, 148318, 148321, 148324]
     cameraVisits:

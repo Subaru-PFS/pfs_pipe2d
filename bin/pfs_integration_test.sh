@@ -783,8 +783,8 @@ bootstrapCamera() {
 
 # The imagePsf (2D PSF of the camera, from isolated arc lines) is used to
 # correct the trace centroids in the detectorMap fit and the reductions. It's
-# fit from a sparse ("shaka") Ne arc, plus a dense arc where Ne has few lines
-# (b). It needs only an approximate detectorMap, adjusted to each exposure
+# fit from a sparse ("shaka") Ne arc, plus dense arcs where Ne has few lines
+# (b, n). It needs only an approximate detectorMap, adjusted to each exposure
 # using the arc lines, so we use the bootstrap detectorMap. There are no
 # fiberProfiles yet, so we use boxcar extraction (only used for the
 # scattered-light model) and don't apply fiberNorms.
