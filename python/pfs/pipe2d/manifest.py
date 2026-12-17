@@ -1252,6 +1252,7 @@ def makeParser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("cameraWhere", help="Butler WHERE clause selecting cameras only")
     cmd.add_argument("--step", help="Step (default: top-level cameras)")
     cmd.add_argument("--camera", help="Restrict to a single camera")
+    cmd.add_argument("--cameras", help="Space-separated cameras (instead of --step and --camera)")
 
     cmd = sub.add_parser("config", help="Config overrides for a step (one per line)")
     cmd.add_argument("step", help="Step")
@@ -1310,6 +1311,16 @@ def run(manifest: Manifest, args: argparse.Namespace) -> tuple[list[str], int]:
     if command == "where":
         return [manifest.where(args.step, args.camera)], 0
     if command == "cameraWhere":
+        if args.cameras is not None:
+            if args.step is not None or args.camera is not None:
+                raise ValueError("--cameras can't be used with --step or --camera")
+            cameras = args.cameras.split()
+            unknown = set(cameras) - set(manifest.cameras)
+            if unknown:
+                raise ValueError(
+                    f"Cameras {sorted(unknown)} are not in the manifest cameras {manifest.cameras}"
+                )
+            return [manifest.cameraWhere(cameras)], 0
         if args.step is not None:
             cameras = manifest._selectCameras(args.step, args.camera)
         elif args.camera is not None:

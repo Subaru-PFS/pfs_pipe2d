@@ -810,6 +810,13 @@ class TestWeekly:
         assert capsys.readouterr().out.strip() == "--bright 30^31^32 --dark 29"
         assert main([weekly.path, "calibFiles", "nirDark"]) == 0
         assert capsys.readouterr().out.splitlines()[0].startswith("nirDark n1 /")
+        assert main([weekly.path, "cameraWhere", "--cameras", "b1 r1 b3"]) == 0
+        assert capsys.readouterr().out.strip() == (
+            "((arm = 'b' AND spectrograph = 1) OR (arm = 'b' AND spectrograph = 3) OR "
+            "(arm = 'r' AND spectrograph = 1))"
+        )
+        assert main([weekly.path, "cameraWhere", "--cameras", "b2"]) == 1
+        capsys.readouterr()
         assert main([weekly.path, "get", "title"]) == 0
         assert capsys.readouterr().out.strip() == "weekly test"
 
