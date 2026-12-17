@@ -1,0 +1,100 @@
+# Weekly test data: Run 31, spectrographs 1 and 3, arms b, r, m, n
+#
+# The data are not in git: they're in a directory given by the environment
+# variable PFS_WEEKLY_DATA_DIR (process_weekly.sh -d), made with
+# weekly/collectWeeklyData.sh (see doc/testing.md).
+#
+# The n arm is expensive to process (ramps), so it uses fewer exposures than
+# the other arms.
+name: weekly-run31
+title: weekly test
+instrument: lsst.obs.pfs.PrimeFocusSpectrograph
+instrumentName: PFS
+dataRoot: "${PFS_WEEKLY_DATA_DIR}"
+validity:                       # certification window for calibs built by the test
+  begin: "2026-10-15T00:00:00"
+  end: "2026-12-01T00:00:00"
+cameras: [b1, b3, r1, r3, m1, m3, n1, n3]
+raw:
+  sps: raw/sps
+  pfsConfig: raw/pfsConfig
+  ramps: raw/ramps
+calibs:
+  nirDark:                      # copied from the production calibs: they take hours to build
+    - {type: nirDark, path: calibs/nirDark}   # TODO: types from the IRP ratios of the n ramps
+  makePfsCalibs: [badRefPixels, h4Linearity]
+steps:
+  bias:                         # m uses the r bias and dark
+    cameras: [b1, b3, r1, r3]
+    visits: "152324..152328"
+  dark:                         # 300 s
+    cameras: [b1, b3, r1, r3]
+    visits: "152348..152352"
+  bootstrap:                    # IIS Ne arc + IIS quartz (engineering fibers)
+    visits: [152439, 152445]
+    cameraVisits:
+      m: [152446, 152448]
+    config:
+      - "bootstrap:targetType=[ENGINEERING]"
+      - "bootstrap:profiles.profileRadius=2"
+      - "bootstrap:profiles.profileSwath=2500"
+      - "bootstrap:profiles.profileOversample=3"
+    cameraConfig:               # TODO: offsets for b3, r3, m1, m3, n1, n3
+      b1: ["bootstrap:spectralOffset=-10"]
+      r1: ["bootstrap:spectralOffset=-5"]
+  imagePsf:                     # sparse ("shaka", MOD4_group1) Ne arcs; dense HgCd for b; not n
+    cameras: [b1, b3, r1, r3, m1, m3]
+    cameraVisits:
+      b: [155885, 152671]
+      r: [155885]
+      m: [153797]
+  detectorMap:                  # quartz trace + one exposure per lamp: Ar, Xe, Kr, HgCd, Ne
+    visits: [152652, 152662, 152665, 152668, 152671, 152675]
+    cameraVisits:
+      n: [152652, 152662, 152668, 152675]           # trace, Ar, Kr, Ne
+      m: [152696, 152684, 152687, 152690, 152693]   # trace, Ar, Xe, Ne, Kr
+  fiberProfiles:                # all 4 MOD4 groups, so all fibers are profiled
+    groups:                     # b, r: all 7 slit dithers + 2 darks
+      - {bright: "153013..153019", dark: "153005..153006", cameras: [b, r]}
+      - {bright: "153396..153402", dark: "153388..153389", cameras: [b, r]}
+      - {bright: "153518..153524", dark: "153510..153511", cameras: [b, r]}
+      - {bright: "153645..153651", dark: "153637..153638", cameras: [b, r]}
+      # n: 3 dithers (home, -0.2 pix, +0.2 pix) + 1 dark
+      - {bright: "153013..153017:2", dark: 153005, cameras: [n]}
+      - {bright: "153396..153400:2", dark: 153388, cameras: [n]}
+      - {bright: "153518..153522:2", dark: 153510, cameras: [n]}
+      - {bright: "153645..153649:2", dark: 153637, cameras: [n]}
+      # m: all 7 slit dithers + 2 darks
+      - {bright: "153790..153796", dark: "153782..153783", cameras: [m]}
+      - {bright: "153942..153948", dark: "153934..153935", cameras: [m]}
+      - {bright: "154720..154726", dark: "154712..154713", cameras: [m]}
+      - {bright: "155131..155137", dark: "155123..155124", cameras: [m]}
+  measureFiberProfiles:         # smoke test: first bright exposure of the first group; not n
+    cameras: [b1, b3, r1, r3, m1, m3]
+    visits: [153013]
+    cameraVisits:
+      m: [153790]
+    config: ["measureProfiles:targetType=[HOME]"]
+  fiberNorms:                   # quartz
+    visits: [152652]
+    cameraVisits:
+      m: [152696]
+  fiberProfilesQa:              # selects the calib and pfsConfig: one visit per camera
+    visits: [155085]
+    cameraVisits:
+      m: [156421]
+  observing:                    # single-exposure pipeline: the quartz + first science visit
+    visits: [152652, 155085]
+    cameraVisits:
+      m: [152696, 156421]
+    config: ["reduceExposure:doApplySkyNorms=False"]   # no skyNorms_calib
+  science:                      # specz_cos (b, r, n; 900 s) and GA_calib (b, m, n; 120 s) -> pfsCoadd
+    cameraVisits:
+      b: [155085, 155086, 155088, 155089, 156421, 156422, 156425, 156426, 156427]
+      r: [155085, 155086, 155088, 155089]
+      m: [156421, 156422, 156425, 156426, 156427]
+      n: [155085, 155086, 156421, 156425]
+    config: ["reduceExposure:doApplySkyNorms=False"]
+checks:
+  maxWallTime: 14400            # seconds; exceeding it is a WARN, never a FAIL
+  baseline: baseline.json

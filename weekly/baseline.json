@@ -1,0 +1,4 @@
+{
+  "comment": "Regression baseline for the weekly test (weekly/manifest.yaml): empty until the first run has been reviewed; then 'pfsPipe2dChecks.py update-baseline --exclude \"perf.*\"'.",
+  "metrics": {}
+}
