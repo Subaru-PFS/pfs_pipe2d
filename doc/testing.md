@@ -292,7 +292,7 @@ fibers:                       # fibers processed beyond extraction (see above)
   minSky: 20
   minFluxStd: 10
 checks:
-  maxWallTime: 1200           # seconds; exceeding it is a WARN
+  maxWallTime: 2700           # seconds; exceeding it is a WARN
   baseline: checks/baseline.json
   thresholds:                 # optional overrides of check thresholds
     detectorMapRmsX: {warn: 0.1, fail: 0.3}
