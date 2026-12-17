@@ -5,7 +5,8 @@
 #
 # We run the whole 2D DRP (bias -> ... -> pfsCoadd) on a small subset of real
 # data described by a manifest (drp_stella_data/manifest.yaml), run drp_qa on
-# the products, and then run pass/fail checks (pfsPipe2dChecks.py).
+# the products, and then run pass/fail checks (pfsPipe2dChecks.py). The weekly
+# test (weekly/process_weekly.sh) uses this with its own manifest and data.
 #
 # Everything about the data (visits, cameras, config overrides, certification
 # validity window, raw paths) comes from the manifest, via pfsManifest.py.
@@ -40,7 +41,7 @@ fi
 
 # Each drp_qa step (*Qa) follows the step whose products it measures, as soon
 # as it can.
-ALL_STEPS="repo ingest flat bias dark bootstrap imagePsf detectorMap"
+ALL_STEPS="repo ingest flat nirCalibs bias dark bootstrap imagePsf detectorMap"
 ALL_STEPS+=" fiberProfiles fiberProfilesQa detectorMapQa measureFiberProfiles fiberNorms fiberNormsQa"
 ALL_STEPS+=" observing observingQa"
 ALL_STEPS+=" science scienceQa export checks"
@@ -53,15 +54,15 @@ SKIP_STATUS=99  # Exit status a step uses to report that it was skipped
 # order in a single background job, started when the driver reaches its first
 # step. Nothing downstream reads their products, except as listed by
 # 'waitsFor' (below) and the checks, which wait for all of them.
-BACKGROUND_GROUPS="flat fiberProfilesQa detectorMapQa measureFiberProfiles fiberNormsQa"
+BACKGROUND_GROUPS="flat,nirCalibs fiberProfilesQa detectorMapQa measureFiberProfiles fiberNormsQa"
 BACKGROUND_GROUPS+=" observing,observingQa scienceQa"
 
 # Print the background steps that must finish before a step can start
 waitsFor() {
     case $1 in
-        repo|ingest|flat|bias|dark) ;;
+        repo|ingest|flat|nirCalibs|bias|dark) ;;  # bias and dark are CCD-only
         checks) echo "${BACKGROUND_GROUPS//,/ }" ;;
-        *) echo flat ;;  # From bootstrap on, ISR applies the fiberFlat
+        *) echo flat nirCalibs ;;  # From bootstrap on, ISR applies the fiberFlat (and NIR calibs)
     esac
 }
 
@@ -69,18 +70,25 @@ usage() {
     cat >&2 <<EOF
 Exercise the PFS 2D pipeline code on real data
 
-Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
-          [-f FRACTION] [-s STEPS] [-S] [-F] [-T] [-P] PREFIX
+Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-J CORES] [-K NUM]
+          [-G] [-m MANIFEST] [-f FRACTION] [-s STEPS] [-S] [-F] [-T] [-P]
+          [-W SECONDS] PREFIX
 
     -b BRANCH   : branch of drp_stella_data to use (default: master)
     -r RERUN    : rerun name to use (default: 'integration')
     -d DIRNAME  : directory name to give data repo (default: 'INTEGRATION')
     -j CORES    : number of cores to use (default: 1)
     -c CORES    : deprecated alias for -j
+    -J CORES    : number of cores for each background step, and for each
+                  camera of the bootstrap (default: as -j)
+    -K NUM      : maximum number of background steps (and bootstrap cameras)
+                  running at once (default: no limit); with -j and -J, this
+                  bounds the number of processes (and so the memory)
     -G          : don't clone or update drp_stella_data from git;
                   use the package set up as \$DRP_STELLA_DATA_DIR
     -m MANIFEST : manifest describing the data
-                  (default: \$DRP_STELLA_DATA_DIR/manifest.yaml)
+                  (default: \$DRP_STELLA_DATA_DIR/manifest.yaml); implies -G
+                  unless -b is given
     -f FRACTION : fraction of SCIENCE fibers to process beyond extraction
                   (default: the manifest's fibers.scienceFraction, or 1)
     -s STEPS    : comma-separated list of steps to run (default: all);
@@ -97,6 +105,8 @@ Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
     -P          : profile the Python processes with a wall-clock sampler
                   (profiles in PREFIX/profile/STEP; summary in
                   PREFIX/profile/report.txt)
+    -W SECONDS  : total wall time above which the checks WARN
+                  (default: the manifest's checks.maxWallTime)
     PREFIX      : directory under which to operate
 EOF
     exit 1
@@ -116,6 +126,9 @@ BRANCH=  # Branch of drp_stella_data to use
 RERUN="integration"  # Rerun name to use
 TARGET="INTEGRATION"  # Directory name to give data repo
 CORES=1  # Number of cores to use
+BG_CORES=  # Number of cores for each background step (default: CORES)
+MAX_BG=  # Maximum number of background steps running at once (default: no limit)
+MAX_WALL=  # Wall time (sec) above which the checks warn (default from the manifest)
 USE_GIT=true  # Clone/update drp_stella_data from git?
 MANIFEST=  # Manifest file
 STEPS=  # Steps to run (comma-separated)
@@ -124,7 +137,7 @@ FIBER_FRACTION=  # Fraction of SCIENCE fibers to keep (default from the manifest
 PROFILE=false  # Profile the Python processes?
 SERIAL=false  # Run every step in the foreground?
 FORKSERVER=true  # Use a forkserver for pipetask's processes?
-while getopts ":b:c:d:Ff:Ghj:m:Pr:Ss:T" opt; do
+while getopts ":b:c:d:Ff:Ghj:J:K:m:Pr:Ss:TW:" opt; do
     case "${opt}" in
         b)
             BRANCH=${OPTARG}
@@ -148,6 +161,12 @@ while getopts ":b:c:d:Ff:Ghj:m:Pr:Ss:T" opt; do
         j)
             CORES=${OPTARG}
             ;;
+        J)
+            BG_CORES=${OPTARG}
+            ;;
+        K)
+            MAX_BG=${OPTARG}
+            ;;
         m)
             MANIFEST=${OPTARG}
             ;;
@@ -166,6 +185,9 @@ while getopts ":b:c:d:Ff:Ghj:m:Pr:Ss:T" opt; do
         T)
             DO_CHECKS=false
             ;;
+        W)
+            MAX_WALL=${OPTARG}
+            ;;
         h | *)
             usage
             ;;
@@ -179,6 +201,15 @@ if [[ -z "$PREFIX" || $# -ne 1 ]]; then
 fi
 
 [[ "$CORES" =~ ^[1-9][0-9]*$ ]] || die "Number of cores must be a positive integer: '$CORES'"
+BG_CORES=${BG_CORES:-$CORES}
+[[ "$BG_CORES" =~ ^[1-9][0-9]*$ ]] || die "Number of background cores must be a positive integer: '$BG_CORES'"
+[[ -z "$MAX_BG" || "$MAX_BG" =~ ^[1-9][0-9]*$ ]] ||
+    die "Maximum number of background steps must be a positive integer: '$MAX_BG'"
+[[ -z "$MAX_WALL" || "$MAX_WALL" =~ ^[1-9][0-9]*$ ]] || die "Wall time must be a positive integer: '$MAX_WALL'"
+# A manifest given explicitly need not come from drp_stella_data, unless a branch is requested
+if [[ -n "$MANIFEST" && -z "$BRANCH" ]]; then
+    USE_GIT=false
+fi
 [[ -z "$FIBER_FRACTION" || "$FIBER_FRACTION" =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0*)?)$ ]] ||
     die "Fiber fraction must be in (0, 1]: '$FIBER_FRACTION'"
 [[ -n "$TARGET" && "$TARGET" != */ && "$TARGET" != *..* ]] || die "Bad repo directory name: '$TARGET'"
@@ -229,6 +260,7 @@ requiredCommands() {
             repo) echo makePfsTestRepo.py ;;
             ingest) echo ingestPfsConfig.py ;;
             flat) echo makeFakeFlat.py ;;
+            nirCalibs) echo makePfsCalibs.py ;;
             imagePsf) echo certifyImagePsfs.py ;;
             detectorMap) echo certifyDetectorMaps.py ;;
             fiberProfiles) echo defineFiberProfilesInputs.py ;;
@@ -287,9 +319,11 @@ else
     if [[ -n "$BRANCH" ]]; then
         warn "Ignoring branch $BRANCH as you chose -G"
     fi
-    [[ -n "${DRP_STELLA_DATA_DIR:-}" ]] || die "DRP_STELLA_DATA_DIR is not set (required with -G)"
+    [[ -n "$MANIFEST" || -n "${DRP_STELLA_DATA_DIR:-}" ]] ||
+        die "DRP_STELLA_DATA_DIR is not set (required with -G, unless -m)"
 fi
-[[ -n "${DRP_STELLA_DATA_DIR:-}" ]] || die "DRP_STELLA_DATA_DIR is not set after setting up drp_stella_data"
+[[ -n "$MANIFEST" || -n "${DRP_STELLA_DATA_DIR:-}" ]] ||
+    die "DRP_STELLA_DATA_DIR is not set after setting up drp_stella_data"
 
 export OMP_NUM_THREADS=1
 
@@ -308,6 +342,7 @@ if ! PROBLEMS=$(manifest validate); then
     die "Manifest $MANIFEST failed validation (missing data?)"
 fi
 
+TITLE=$(manifest get title 2>/dev/null) || TITLE="integration test"  # For banners
 INSTRUMENT=$(manifest get instrument)  # e.g., lsst.obs.pfs.PrimeFocusSpectrograph
 INST=$(manifest get instrumentName)  # e.g., PFS
 CAMERAS=$(manifest cameras)
@@ -328,25 +363,34 @@ fi
 # --no-versions: recording the package versions takes several seconds per run
 # (it runs 'git diff' on each locally set-up package); we record the set-up
 # packages once instead (logs/versions.txt).
-PIPETASK=(pipetask --long-log --log-level pfs=INFO run --register-dataset-types --fail-fast -j "$CORES"
-          --no-versions -b "$DATASTORE" --instrument "$INSTRUMENT")
+#
+# PIPETASK_BASE lacks the -j option: PIPETASK adds it, with CORES for the
+# foreground steps; usePipetaskCores changes that (for background steps).
+PIPETASK_BASE=(pipetask --long-log --log-level pfs=INFO run --register-dataset-types --fail-fast
+               --no-versions -b "$DATASTORE" --instrument "$INSTRUMENT")
 # A forkserver imports pipetask's modules once, and starts processes quickly
 # (with spawn, each process re-imports everything, and pipetask starts them
 # one at a time).
 if $FORKSERVER; then
-    PIPETASK+=(--start-method forkserver)
+    PIPETASK_BASE+=(--start-method forkserver)
 else
-    PIPETASK+=(--start-method spawn)
+    PIPETASK_BASE+=(--start-method spawn)
 fi
+# Set the number of cores used by pipetask
+# Usage: usePipetaskCores CORES
+usePipetaskCores() {
+    PIPETASK=("${PIPETASK_BASE[@]}" -j "$1")
+}
+usePipetaskCores "$CORES"
 
 cat <<EOF
-PFS integration test
+PFS $TITLE
     manifest:   $MANIFEST
     datastore:  $DATASTORE
     rerun:      $RERUN
     cameras:    $CAMERAS
     validity:   $BEGIN .. $END
-    cores:      $CORES
+    cores:      $CORES (background: $BG_CORES${MAX_BG:+; at most $MAX_BG at once})
     background: $($SERIAL && echo none || echo "${BACKGROUND_GROUPS// /, }")
     forkserver: $FORKSERVER
     steps:     $SELECTED
@@ -561,11 +605,12 @@ step_ingest() {
 
 # Fake fiberFlat: real data has no quartz flats in the integration test
 step_flat() {
-    local flatDir="$PREFIX/fakeFlat" ecsv camera arm spectrograph
+    local flatDir="$PREFIX/fakeFlat" ecsv camera arm spectrograph nirFlag=()
     cleanCollections "$RERUN/fakeFlat"
     run rm -rf "$flatDir"
     run mkdir -p "$flatDir"
-    run makeFakeFlat.py "$flatDir"  # Writes all b,r,m cameras (~200 MB each)
+    [[ " $CAMERAS " == *" n"[1-4]" "* ]] && nirFlag=(--doNir)
+    run makeFakeFlat.py "$flatDir" "${nirFlag[@]}"  # Writes all b,r,m(,n) cameras (~200 MB each)
 
     # Ingest only the manifest cameras
     ecsv="$flatDir/fiberFlat.ecsv"
@@ -593,6 +638,74 @@ step_flat() {
     run butler ingest-files "$DATASTORE" fiberFlat "$RERUN/fakeFlat" "$ecsv" --transfer copy
     run rm -rf "$flatDir"  # The datastore has its own copies
     certify "$RERUN/fakeFlat" fiberFlat
+}
+
+# Calibrations for the n arm that the test doesn't build: NIR darks from files
+# (they take hours to build), and the badRefPixels and h4Linearity from
+# drp_pfs_data (via makePfsCalibs.py). The n defects are curated calibrations
+# (from the ingest step). These are certified into $CALIB.
+step_nirCalibs() {
+    local files datasetType camera path types=" " type ecsv arm spectrograph products=() product
+    local chain nirCameras=() iteration=20000101a
+    for camera in $CAMERAS; do
+        [[ "$camera" == n* ]] && nirCameras+=("$camera")
+    done
+    files=$(manifest calibFiles nirDark)
+    products=($(manifest get calibs.makePfsCalibs 2>/dev/null || true))
+    if [[ ${#nirCameras[@]} -eq 0 || (-z "$files" && ${#products[@]} -eq 0) ]]; then
+        cleanCollections "$RERUN/nirCalibs"
+        skipStep "no n cameras, or no NIR calibs in the manifest"
+    fi
+    cleanCollections "$RERUN/nirCalibs"
+
+    # NIR darks: one ECSV file (and RUN collection) per dataset type
+    while read -r datasetType camera path; do
+        [[ -n "$datasetType" ]] || continue
+        ecsv="$PREFIX/nirCalibs-$datasetType.ecsv"
+        if [[ "$types" != *" $datasetType "* ]]; then
+            types+="$datasetType "
+            {
+                echo "# %ECSV 1.0"
+                echo "# ---"
+                echo "# datatype:"
+                echo "# - {name: filename, datatype: string}"
+                echo "# - {name: instrument, datatype: string}"
+                echo "# - {name: arm, datatype: string}"
+                echo "# - {name: spectrograph, datatype: int64}"
+                echo "# schema: astropy-2.0"
+                echo "filename instrument arm spectrograph"
+            } > "$ecsv"
+        fi
+        arm=${camera:0:1}
+        spectrograph=${camera:1}
+        echo "$path $INST $arm $spectrograph" >> "$ecsv"
+    done <<< "$files"
+    for type in $types; do
+        # The dataset types are registered with the instrument. The files are
+        # large, so we link to them: the data directory must outlive the repo.
+        run butler ingest-files "$DATASTORE" "$type" "$RERUN/nirCalibs/$type" "$PREFIX/nirCalibs-$type.ecsv" \
+            --transfer link
+        run rm -f "$PREFIX/nirCalibs-$type.ecsv"
+        certify "$RERUN/nirCalibs/$type" "$type"
+    done
+
+    # badRefPixels and h4Linearity: makePfsCalibs.py certifies into its own
+    # collection, valid for all time; we certify them into $CALIB.
+    if [[ ${#products[@]} -gt 0 ]]; then
+        run makePfsCalibs.py "$DATASTORE" --instrument "$INST" --products "${products[@]}" \
+            --root "$RERUN/nirCalibs" --ticket makePfsCalibs --tag "$INST" --iteration "$iteration" \
+            --register-dataset-types
+        for product in "${products[@]}"; do
+            chain="$RERUN/nirCalibs/makePfsCalibs/$INST/${product}Gen.$iteration"
+            # makePfsCalibs.py skips files it can't read (e.g., git-lfs pointers)
+            for camera in "${nirCameras[@]}"; do
+                hasDatasets "$product" "$chain" \
+                    "instrument = '$INST' AND arm = 'n' AND spectrograph = ${camera:1}" ||
+                    die "makePfsCalibs.py didn't install $product for $camera: is drp_pfs_data complete (git lfs)?"
+            done
+            certify "$chain" "$product"
+        done
+    fi
 }
 
 step_bias() {
@@ -626,27 +739,39 @@ step_bootstrap() {
     pipeline=$(pipelineFor bootstrap "$DRP_STELLA_DIR/pipelines/bootstrap.yaml")
     cleanCollections "$RERUN/bootstrap"
     # The cameras are independent, so we run them at the same time (unless -S),
-    # labelling their output. Background jobs ignore SIGINT, so kill them if
-    # we're stopped (we're in a subshell, so the trap is ours alone).
+    # up to MAX_BG at once, each with BG_CORES, labelling their output.
+    # Background jobs ignore SIGINT, so kill them if we're stopped (we're in a
+    # subshell, so the trap is ours alone).
     local pids=() pid failed=0
     trap 'for pid in "${pids[@]}"; do isRunning "$pid" && killTree "$pid"; done' EXIT
+    $SERIAL || usePipetaskCores "$BG_CORES"
     for camera in $cameras; do
         where=$(manifest where bootstrap --camera "$camera")
         args=$(configArgs bootstrap "$camera")
         readLines config "$args"
         if $SERIAL; then
             bootstrapCamera "$camera" "$pipeline" "$where" "${config[@]}"
-        else
-            # A subshell, so $! is the parent of the whole pipeline
-            (bootstrapCamera "$camera" "$pipeline" "$where" "${config[@]}" 2>&1 | sed -u "s/^/[$camera] /") &
-            pids+=($!)
+            continue
         fi
+        if [[ -n "$MAX_BG" && ${#pids[@]} -ge $MAX_BG ]]; then
+            # Wait for the oldest
+            wait "${pids[0]}" || failed=$((failed + 1))
+            pids=("${pids[@]:1}")
+        fi
+        # A subshell, so $! is the parent of the whole pipeline
+        (bootstrapCamera "$camera" "$pipeline" "$where" "${config[@]}" 2>&1 | sed -u "s/^/[$camera] /") &
+        pids+=($!)
     done
     for pid in "${pids[@]}"; do
         wait "$pid" || failed=$((failed + 1))
     done
     trap - EXIT
     [[ $failed -eq 0 ]] || die "bootstrap failed for $failed camera(s)"
+    # Certify one at a time, rather than having the cameras write to the
+    # registry at once
+    for camera in $cameras; do
+        certify "$RERUN/bootstrap/$camera" detectorMap_bootstrap
+    done
 }
 
 # Usage: bootstrapCamera CAMERA PIPELINE WHERE [CONFIG...]
@@ -654,7 +779,6 @@ bootstrapCamera() {
     local camera=$1 pipeline=$2 where=$3
     shift 3
     run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/bootstrap/$camera" -p "$pipeline" -d "$where" "$@"
-    certify "$RERUN/bootstrap/$camera" detectorMap_bootstrap
 }
 
 # The imagePsf (2D PSF of the camera, from isolated arc lines) is used to
@@ -709,36 +833,43 @@ step_detectorMap() {
         --begin-date "$BEGIN" --end-date "$END"
 }
 
+# The fiberProfiles groups may apply to different cameras (e.g., the m arm has
+# its own exposures). Cameras with the same groups form a fiberProfiles run
+# (profiles_run), which is processed only for those cameras. With a single run,
+# it is named PROFILES_RUN; otherwise PROFILES_RUN_1, PROFILES_RUN_2, etc.
 step_fiberProfiles() {
-    local profiles line words=() defineArgs=() config=() args pipeline cameraWhere
+    local runs line cameras defineArgs words=() config=() args pipeline cameraWhere where= name numRuns ii=0
     cleanCollections "$RERUN/fiberProfiles"
 
-    # Define the inputs. Each line of 'pfsManifest.py profiles' holds the
-    # --bright/--dark arguments for one group. This can't be redone with the
-    # same name, so reuse an existing definition.
-    if ! $FRESH_REPO && hasDatasets profiles_visits "$INST/fiberProfilesInputs" \
-        "instrument = '$INST' AND profiles_run = '$PROFILES_RUN'"
-    then
-        echo "Reusing existing fiberProfiles inputs for profiles_run=$PROFILES_RUN"
-        echo "(if the manifest's fiberProfiles groups changed, rerun from the 'repo' step)"
-    else
-        profiles=$(manifest profiles)
-        while IFS= read -r line; do
-            [[ -n "$line" ]] || continue
-            read -r -a words <<< "$line"
-            defineArgs+=("${words[@]}")
-        done <<< "$profiles"
-        [[ ${#defineArgs[@]} -gt 0 ]] || die "No fiberProfiles groups in manifest"
-        run defineFiberProfilesInputs.py "$DATASTORE" "$INST" "$PROFILES_RUN" "${defineArgs[@]}"
-    fi
+    runs=$(manifest profileRuns)
+    [[ -n "$runs" ]] || die "No fiberProfiles groups in manifest"
+    numRuns=$(echo "$runs" | grep -c .)
+    while IFS=$'\t' read -r cameras defineArgs; do
+        [[ -n "$cameras" ]] || continue
+        ii=$((ii + 1))
+        name=$PROFILES_RUN
+        [[ $numRuns -eq 1 ]] || name="${PROFILES_RUN}_$ii"
+        # Define the inputs. This can't be redone with the same name, so reuse
+        # an existing definition.
+        if ! $FRESH_REPO && hasDatasets profiles_visits "$INST/fiberProfilesInputs" \
+            "instrument = '$INST' AND profiles_run = '$name'"
+        then
+            echo "Reusing existing fiberProfiles inputs for profiles_run=$name"
+            echo "(if the manifest's fiberProfiles groups changed, rerun from the 'repo' step)"
+        else
+            read -r -a words <<< "$defineArgs"
+            run defineFiberProfilesInputs.py "$DATASTORE" "$INST" "$name" "${words[@]}"
+        fi
+        cameraWhere=$(manifest cameraWhere --cameras "$cameras")
+        where+="${where:+ OR }(profiles_run = '$name' AND $cameraWhere)"
+    done <<< "$runs"
+    [[ $numRuns -eq 1 ]] || where="($where)"
 
-    cameraWhere=$(manifest cameraWhere --step fiberProfiles)
     args=$(configArgs fiberProfiles)
     readLines config "$args"
     pipeline=$(pipelineFor fiberProfiles "$DRP_STELLA_DIR/pipelines/fitFiberProfiles.yaml")
     run "${PIPETASK[@]}" -i "$RAW,$INST/fiberProfilesInputs,$CALIB" -o "$RERUN/fiberProfiles" \
-        -p "$pipeline" -d "instrument = '$INST' AND profiles_run = '$PROFILES_RUN' AND $cameraWhere" \
-        "${config[@]}"
+        -p "$pipeline" -d "instrument = '$INST' AND $where" "${config[@]}"
     certify "$RERUN/fiberProfiles" fiberProfiles
 }
 
@@ -865,11 +996,11 @@ step_science() {
 # Run the per-exposure drp_qa tasks on the outputs of a step
 # Usage: runExposureQa STEP WHERE
 runExposureQa() {
-    local step=$1 where=$2
+    local step=$1 where=$2 pipeline
     [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
     cleanCollections "$RERUN/${step}Qa"
-    run "${PIPETASK[@]}" -i "$RAW,$CALIB,$RERUN/$step" -o "$RERUN/${step}Qa" \
-        -p "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats" -d "$where"
+    pipeline=$(pipelineFor "${step}Qa" "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats")
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB,$RERUN/$step" -o "$RERUN/${step}Qa" -p "$pipeline" -d "$where"
 }
 
 # Validate the new detectorMap, as drp_qa's 'calib detectorMaps measure' does:
@@ -895,18 +1026,23 @@ step_detectorMapQa() {
 }
 
 # fiberProfilesQa measures the certified calibration; the visit just selects
-# the calib and pfsConfig, so one visit suffices.
+# the calib and pfsConfig, so one visit suffices. The manifest may specify the
+# visits (with a fiberProfilesQa step), e.g., where cameras need different visits.
 step_fiberProfilesQa() {
-    local first cameraWhere
+    local first cameraWhere where
     [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
     cleanCollections "$RERUN/fiberProfilesQa"
-    first=$(manifest visits science)
-    first=${first%% *}
-    [[ -n "$first" ]] || die "No science visit to select the fiberProfiles"
-    cameraWhere=$(manifest cameraWhere --step fiberProfiles)
+    if hasStep fiberProfilesQa; then
+        where=$(manifest where fiberProfilesQa)
+    else
+        first=$(manifest visits science)
+        first=${first%% *}
+        [[ -n "$first" ]] || die "No science visit to select the fiberProfiles"
+        cameraWhere=$(manifest cameraWhere --step fiberProfiles)
+        where="instrument = '$INST' AND visit = $first AND $cameraWhere"
+    fi
     run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/fiberProfilesQa" \
-        -p "$DRP_QA_DIR/pipelines/fiberProfilesQa.yaml" \
-        -d "instrument = '$INST' AND visit = $first AND $cameraWhere"
+        -p "$DRP_QA_DIR/pipelines/fiberProfilesQa.yaml" -d "$where"
 }
 
 step_fiberNormsQa() {
@@ -937,7 +1073,7 @@ step_export() {
 step_checks() {
     run rm -rf "$PREFIX/checks"  # Don't leave stale results
     run pfsPipe2dChecks.py run "$DATASTORE" --manifest "$MANIFEST" --rerun "$RERUN" \
-        --outdir "$PREFIX/checks" --timings "$TIMINGS"
+        --outdir "$PREFIX/checks" --timings "$TIMINGS" ${MAX_WALL:+--max-wall-time "$MAX_WALL"}
 }
 
 
@@ -1029,20 +1165,48 @@ groupOf() {
 # Usage: runGroup GROUP PROGRESS_FILE
 runGroup() {
     local name start status stepStatus
+    usePipetaskCores "$BG_CORES"  # We're in a background job, so this doesn't affect the foreground
     for name in ${1//,/ }; do
         isSelected "$name" || continue
+        acquireSlot
         start=$(date +%s)
         printf 'START\t%s\t%d\n' "$name" "$start" >> "$2"
         set +e
         runStep "$name" > "$LOGDIR/$name.log" 2>&1
         status=$?
         set -e
+        releaseSlot
         stepStatus=$(statusName "$status")
         printf 'END\t%s\t%d\t%d\t%s\n' "$name" "$start" "$(date +%s)" "$stepStatus" >> "$2"
         if [[ "$stepStatus" == FAIL && " $NONFATAL_STEPS " != *" $name "* ]]; then
             return 1
         fi
     done
+}
+
+# Wait for a slot to run a background step (if MAX_BG is set)
+#
+# The slots are directories (mkdir is atomic); the slot held is SLOT.
+acquireSlot() {
+    local ii
+    SLOT=
+    [[ -n "$MAX_BG" ]] || return 0
+    while true; do
+        for ((ii = 1; ii <= MAX_BG; ii++)); do
+            if mkdir "$BACKGROUND_DIR/slot.$ii" 2>/dev/null; then
+                SLOT="$BACKGROUND_DIR/slot.$ii"
+                return 0
+            fi
+        done
+        sleep 5
+    done
+}
+
+# Release the slot held (if any)
+releaseSlot() {
+    [[ -n "$SLOT" ]] && rmdir "$SLOT"
+    SLOT=
+    return 0
 }
 
 # Start a background group
@@ -1052,6 +1216,7 @@ startGroup() {
     for name in ${group//,/ }; do
         isSelected "$name" && names+=" $name"
     done
+
     echo
     banner "START${names} (in the background; log in $LOGDIR/<step>.log)"
     : > "$BACKGROUND_DIR/${group//,/+}"
@@ -1191,7 +1356,7 @@ summary() {
         killBackground
     fi
     echo
-    echo "==================== Integration test summary ===================="
+    echo "==================== PFS $TITLE summary ===================="
     printf '%-21s %8s  %s\n' STEP SECONDS STATUS
     for ((ii = 0; ii < ${#STEP_NAMES[@]}; ii++)); do
         name=${STEP_NAMES[$ii]}
@@ -1241,7 +1406,7 @@ summary() {
     elif [[ $status -ne 0 ]]; then
         echo "FAILED (exit status $status)"
     else
-        echo "Done with integration test."
+        echo "Done with $TITLE."
     fi
     exit "$status"
 }
