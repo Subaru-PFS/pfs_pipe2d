@@ -6,7 +6,7 @@
 # The raw files needed are those of weekly/manifest.yaml (each camera has its
 # own visits). They are found in the telescope data directory
 # (RAWROOT/YYYY-MM-DD/{sps,ramps,pfsConfig}), using the visit dates in
-# weekly/run31-visits.txt (and the days either side), and copied with their
+# weekly/run30-visits.txt (and the days either side), and copied with their
 # original names. Files already present are not copied again, so an
 # interrupted run can be resumed. The NIR darks are collected separately,
 # with weekly/fetchNirDarks.py. Finally, write SHA256SUMS for the data.
@@ -19,7 +19,7 @@ set -eo pipefail
 HERE=$(unset CDPATH && cd "$(dirname "$0")" && pwd)
 RAWROOT=/data/raw
 MANIFEST="$HERE/manifest.yaml"
-VISITS="$HERE/run31-visits.txt"
+VISITS="$HERE/run30-visits.txt"
 SUMS_ONLY=false
 
 usage() {

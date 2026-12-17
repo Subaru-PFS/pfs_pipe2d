@@ -2,7 +2,7 @@
 
 #
 # Run the weekly test: the integration test driver (bin/pfs_integration_test.sh)
-# on the weekly's larger set of real data (weekly/manifest.yaml: Run 31,
+# on the weekly's larger set of real data (weekly/manifest.yaml: Run 30,
 # spectrographs 1 and 3, arms b, r, m, n). The data aren't in git: they're in
 # a directory made by weekly/collectWeeklyData.sh. See doc/testing.md.
 #

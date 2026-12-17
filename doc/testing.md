@@ -426,9 +426,11 @@ the end. To change the data:
 
 The weekly test (`weekly/process_weekly.sh`) is a more thorough regression test
 of the week's merged work. It runs the integration test script on a larger set
-of Run 31 data, described by `weekly/manifest.yaml`: spectrographs 1 and 3, arms
-b, r, m and n, all fibers (all four MOD4 fiberProfiles groups), and two science
-fields (specz_cos: b, r, n; GA_calib: b, m, n) to `pfsCoadd`. The n arm is
+of Run 30 data, described by `weekly/manifest.yaml`: spectrographs 1 and 3, arms
+b, r, m and n, all fibers (all four MOD4 fiberProfiles groups), and science to
+`pfsCoadd`: six SSP_CO pairs (b, r, n; the Run 30 visits of the science
+weekly) and SSP_GA_m31 test exposures (b, m, n). Because they include SSP
+data, the weekly data must not be made public. The n arm is
 expensive to process (ramps), so it uses fewer exposures than the other arms;
 it is not used for the imagePsf or `measureFiberProfiles`. The NIR darks are
 not built (that takes hours), but copied from production calibs; the
@@ -458,14 +460,14 @@ made from it. To make it (on the Hilo server):
 
 ```sh
 weekly/collectWeeklyData.sh [-r /data/raw] DATADIR     # raw data and checksums
-python weekly/fetchNirDarks.py REPO PFS/defaults DATADIR --visit 155085   # NIR darks
+python weekly/fetchNirDarks.py REPO PFS/defaults DATADIR --visit 149481   # NIR darks
 weekly/collectWeeklyData.sh -c DATADIR                 # update the checksums
 ```
 
 `collectWeeklyData.sh` copies the raw files that the manifest needs (with
 `pfsManifest.py rawFiles`), finding them by the dates in
-`weekly/run31-visits.txt`; it can be resumed. If the manifest changes, update
-`run31-visits.txt` and run it again.
+`weekly/run30-visits.txt`; it can be resumed. If the manifest changes, update
+`run30-visits.txt` and run it again.
 
 The regression baseline is `weekly/baseline.json`. It shouldn't include
 the performance metrics, which depend on the machine:
