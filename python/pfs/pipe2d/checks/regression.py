@@ -52,6 +52,14 @@ DEFAULT_TOLERANCES = (
     (r"\.max(Spatial|Spectral)OffsetDelta(\.|$)", {"abs": 0.01, "direction": "lower"}),
     # drp_qa fiberProfiles wing fraction (drp_qa warns on a change of 0.008): absolute
     (r"\.medWingFrac$", {"abs": 0.008, "direction": "both"}),
+    # DetectorMap fit softening (pix; the threshold checks warn at 0.05 pix):
+    # absolute, as it can be zero
+    (r"Soften$", {"abs": 0.02, "direction": "lower"}),
+    # imagePsf trace correction (pix): absolute, as it is near zero
+    (r"\.traceCorrectionMedian$", {"abs": 0.02, "direction": "both"}),
+    (r"\.traceCorrectionRms$", {"abs": 0.02, "direction": "lower"}),
+    # imagePsf size (pix)
+    (r"^calibQuality\.imagePsf\..*\.size$", {"rel": 0.05, "direction": "both"}),
     # Numbers of lines/profiles/standards: more is better
     (
         r"(NumLines|numLines|linesPerFiber|numProfiles|nProfiles|numFluxStd|nLines)",

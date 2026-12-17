@@ -824,6 +824,12 @@ def testDefaultTolerance():
     name = "drpQa.20.b1.slitOffsetInvariance.maxSpatialOffsetDelta.spatial"
     assert defaultTolerance(name) == {"abs": 0.01, "direction": "lower"}
     assert defaultTolerance("drpQa.fiberProfiles.b1.medWingFrac") == {"abs": 0.008, "direction": "both"}
+    soften = {"abs": 0.02, "direction": "lower"}
+    assert defaultTolerance("calibQuality.detectorMap.b1.reservedXSoften") == soften
+    assert defaultTolerance("calibQuality.adjustment.155085.r1.reservedYSoften", qualityRel=0.3) == soften
+    assert defaultTolerance("calibQuality.imagePsf.b1.traceCorrectionRms") == soften
+    assert defaultTolerance("calibQuality.imagePsf.b1.traceCorrectionMedian")["direction"] == "both"
+    assert defaultTolerance("calibQuality.imagePsf.r1.size") == {"rel": 0.05, "direction": "both"}
 
 
 def testUpdateBaseline():
