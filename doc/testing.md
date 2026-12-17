@@ -158,7 +158,7 @@ pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
 Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
 `-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-f FRACTION`
 (fraction of SCIENCE fibers to process), `-s STEPS`, `-S` (serial: no
-background steps), `-F` (forkserver; see below), `-T`, `-P` (profile;
+background steps), `-F` (no forkserver; see below), `-T`, `-P` (profile;
 see below).
 
 `pipetask` runs with `--no-versions` (recording the package versions runs
@@ -167,10 +167,11 @@ run); instead, the set-up packages are listed once in
 `$PREFIX/logs/versions.txt`. If obs_lsst is set up (it's an optional dependency of cp_pipe), the
 script unsets it up, as every `butler` command would import it.
 
-`-F` has `pipetask` start its processes with a forkserver
+`pipetask` starts its processes with a forkserver
 (`--start-method forkserver`) rather than spawning each one: spawning a
 process re-imports `pipetask` and the pipeline's modules (several seconds), and
-`pipetask` starts them one at a time. This is new, so it's optional for now.
+`pipetask` starts them one at a time. `-F` spawns them instead
+(`--start-method spawn`), in case the forkserver causes trouble.
 
 A failure of `measureFiberProfiles`, a drp_qa step (`*Qa`) or `export` doesn't stop the run, but
 makes the exit status nonzero (and the checks report the failed step).
@@ -232,8 +233,8 @@ Notes:
   sampler can't run; that time goes to the stack when the sampler next runs.
 - The sampler starts from a `usercustomize` module in
   `$PFS_PIPE2D_DIR/etc/profiling`, put on the `PYTHONPATH`; user site
-  customization must be enabled (no `PYTHONNOUSERSITE`). With `-F`, the
-  sampler restarts in each process forked by the forkserver. To profile anything
+  customization must be enabled (no `PYTHONNOUSERSITE`). The sampler
+  restarts in each process forked by the forkserver. To profile anything
   else: `PYTHONPATH=$PFS_PIPE2D_DIR/etc/profiling:$PYTHONPATH
   PFS_PIPE2D_PROFILE=/path/to/profiles COMMAND`.
 

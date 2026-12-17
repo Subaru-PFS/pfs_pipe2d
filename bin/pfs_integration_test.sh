@@ -91,8 +91,8 @@ Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
     -S          : run every step in the foreground, one at a time, rather
                   than running ${BACKGROUND_GROUPS// /, } in the background
                   (less memory, but slower; logs on the terminal)
-    -F          : have pipetask start its processes with a forkserver rather
-                  than spawning each one (faster start-up)
+    -F          : have pipetask spawn each of its processes, rather than
+                  forking them from a forkserver (slower start-up)
     -T          : don't run the checks
     -P          : profile the Python processes with a wall-clock sampler
                   (profiles in PREFIX/profile/STEP; summary in
@@ -123,7 +123,7 @@ DO_CHECKS=true  # Run the checks?
 FIBER_FRACTION=  # Fraction of SCIENCE fibers to keep (default from the manifest)
 PROFILE=false  # Profile the Python processes?
 SERIAL=false  # Run every step in the foreground?
-FORKSERVER=false  # Use a forkserver for pipetask's processes?
+FORKSERVER=true  # Use a forkserver for pipetask's processes?
 while getopts ":b:c:d:Ff:Ghj:m:Pr:Ss:T" opt; do
     case "${opt}" in
         b)
@@ -140,7 +140,7 @@ while getopts ":b:c:d:Ff:Ghj:m:Pr:Ss:T" opt; do
             FIBER_FRACTION=${OPTARG}
             ;;
         F)
-            FORKSERVER=true
+            FORKSERVER=false
             ;;
         G)
             USE_GIT=false
@@ -330,8 +330,13 @@ fi
 # packages once instead (logs/versions.txt).
 PIPETASK=(pipetask --long-log --log-level pfs=INFO run --register-dataset-types --fail-fast -j "$CORES"
           --no-versions -b "$DATASTORE" --instrument "$INSTRUMENT")
+# A forkserver imports pipetask's modules once, and starts processes quickly
+# (with spawn, each process re-imports everything, and pipetask starts them
+# one at a time).
 if $FORKSERVER; then
     PIPETASK+=(--start-method forkserver)
+else
+    PIPETASK+=(--start-method spawn)
 fi
 
 cat <<EOF
