@@ -39,9 +39,15 @@ steps:
       - "bootstrap:profiles.profileRadius=2"
       - "bootstrap:profiles.profileSwath=2500"
       - "bootstrap:profiles.profileOversample=3"
-    cameraConfig:               # TODO: offsets for b3, r3, m1, m3, n1, n3
-      b1: ["bootstrap:spectralOffset=-10"]
-      r1: ["bootstrap:spectralOffset=-5"]
+    cameraConfig:               # spectral offsets (pix); b1, r1 as for the integration test; others measured from
+      b1: ["bootstrap:spectralOffset=-10"]   # the Run 31 detectorMaps (u/price/pipe2d-1823/20261207-detectorMap)
+      r1: ["bootstrap:spectralOffset=-5"]    # relative to drp_pfs_data's detectorMap-sim-<camera>.fits
+      b3: ["bootstrap:spectralOffset=-11"]
+      r3: ["bootstrap:spectralOffset=18"]
+      m1: ["bootstrap:spectralOffset=-17"]
+      m3: ["bootstrap:spectralOffset=9"]
+      n1: ["bootstrap:spectralOffset=28"]
+      n3: ["bootstrap:spectralOffset=-1"]
   imagePsf:                     # sparse ("shaka", MOD4_group1) Ne arcs; dense HgCd for b; not n
     cameras: [b1, b3, r1, r3, m1, m3]
     cameraVisits:
