@@ -5,9 +5,9 @@ from bias to `pfsCoadd`, on a small subset of real Subaru data. It then runs
 drp_qa on the products, and finally runs pass/fail checks
 (`pfsPipe2dChecks.py`).
 
-The weekly test (`weekly/`) still uses the old simulated data. It is being
-migrated separately (to come); the manifest format below is designed to serve
-it too.
+The weekly test (`weekly/process_weekly.sh`) runs the same script on a larger
+set of real data (two spectrographs, all four arms): see
+[Weekly test](#weekly-test) below.
 
 
 ## Data
@@ -71,14 +71,15 @@ Steps marked † run in the background (see below).
 |---|---|---|
 | `repo` | Creates a new repo (`makePfsTestRepo.py`); **deletes any existing one** | |
 | `ingest` | Ingests raws and pfsConfigs; writes curated calibs | `PFS/raw/sps`, `PFS/raw/pfsConfig`, `PFS/calib` |
-| `flat` † | Makes and ingests a fake `fiberFlat` (`makeFakeFlat.py`); certifies it | `$RERUN/fakeFlat` |
+| `flat` † | Makes and ingests a fake `fiberFlat` (`makeFakeFlat.py`, with `--doNir` if there are n cameras); certifies it | `$RERUN/fakeFlat` |
+| `nirCalibs` † | n arm only (SKIP otherwise): ingests the NIR darks from the manifest's `calibs.nirDark` files, and installs its `calibs.makePfsCalibs` products (`badRefPixels`, `h4Linearity`) from drp_pfs_data with `makePfsCalibs.py`; certifies them (the n defects are curated calibs, from `ingest`) | `$RERUN/nirCalibs/...` |
 | `bias` | `bias.yaml`; certify | `$RERUN/bias` |
 | `dark` | `dark.yaml`; certify | `$RERUN/dark` |
-| `bootstrap` | `bootstrap.yaml`, once per camera (in parallel); certify `detectorMap_bootstrap` | `$RERUN/bootstrap/<camera>` |
+| `bootstrap` | `bootstrap.yaml`, once per camera (in parallel, with `-J` cores each, at most `-K` at once); then certify `detectorMap_bootstrap` | `$RERUN/bootstrap/<camera>` |
 | `imagePsf` | `fitImagePsf.yaml#fit`, starting from the bootstrap detectorMap, with boxcar extraction (there are no fiberProfiles yet); certify `imagePsf` (used to correct the trace centroids in the detectorMap fit and the reductions) | `$RERUN/imagePsf` |
 | `detectorMap` | `detectorMap.yaml`, starting from the bootstrap; certify `detectorMap_calib` | `$RERUN/detectorMap` |
-| `fiberProfiles` | `defineFiberProfilesInputs.py` + `fitFiberProfiles.yaml`; certify | `$RERUN/fiberProfiles` |
-| `fiberProfilesQa` † | drp_qa: `fiberProfilesQa.yaml` on the certified fiberProfiles | `$RERUN/fiberProfilesQa` |
+| `fiberProfiles` | `defineFiberProfilesInputs.py` + `fitFiberProfiles.yaml`; certify. Groups that apply to different cameras (see the manifest) are separate fiberProfiles runs (`$RERUN_1`, `$RERUN_2`, ...), each processed for its cameras only | `$RERUN/fiberProfiles` |
+| `fiberProfilesQa` † | drp_qa: `fiberProfilesQa.yaml` on the certified fiberProfiles (selected with the first science visit, or the manifest's `fiberProfilesQa` visits) | `$RERUN/fiberProfilesQa` |
 | `detectorMapQa` † | Validates the certified detectorMap, as drp_qa's `calib detectorMaps measure`: reduces the `detectorMap` exposures with it (`reduceExposure.yaml`, no fiberNorms), then `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats`. It needs the fiberProfiles, so it follows them | `$RERUN/detectorMapQa` |
 | `measureFiberProfiles` † | Smoke test of `measureFiberProfiles.yaml` on one bright profile exposure (output renamed `fiberProfiles_measured`, never certified) | `$RERUN/measureFiberProfiles` |
 | `fiberNorms` | `fiberNorms.yaml`; certify `fiberNorms_calib` | `$RERUN/fiberNorms` |
@@ -98,15 +99,18 @@ which the `observing` step also reduces) is judged for each reduction.
 
 Steps off the critical path (†) run in the background, overlapping the steps
 that follow, since nothing downstream reads their products: the fake flat
-(until `bootstrap`, whose ISR applies it), the drp_qa steps,
+and NIR calibs (until `bootstrap`, whose ISR applies them), the drp_qa steps,
 `measureFiberProfiles`, and `observing` (with `observingQa`), which is
 independent of `science` (`science.yaml` reduces its exposures itself). The
 `checks` step waits for all of them. A background step's log is only in
 `$PREFIX/logs/<step>.log`, not on the terminal; its start is announced, and its
 end when the driver next waits for it. If the run stops (a failure, or Ctrl-C),
 the background steps are killed. Running steps at the same time takes more
-memory (several `pipetask -j CORES` at once; a `reduceExposure` quantum needs up
-to ~8 GB); `-S` runs everything one step at a time.
+memory (several `pipetask` runs at once; a `reduceExposure` quantum needs up
+to ~8 GB). `-J CORES` sets the cores of each background step (default: as
+`-j`), and `-K NUM` the maximum number of background steps running at once
+(default: no limit), so at most `-j` + `-J` x `-K` processes run. `-S` runs
+everything one step at a time.
 
 Calibs are certified into `PFS/calib` with the manifest's validity window.
 The default rerun is `integration` and the default repo directory is
@@ -156,10 +160,12 @@ pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
 ```
 
 Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
-`-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-f FRACTION`
-(fraction of SCIENCE fibers to process), `-s STEPS`, `-S` (serial: no
-background steps), `-F` (no forkserver; see below), `-T`, `-P` (profile;
-see below).
+`-j CORES` (`-c` is a deprecated alias), `-J CORES` and `-K NUM` (background
+steps; see above), `-G`, `-m MANIFEST` (implies `-G` unless `-b` is given),
+`-f FRACTION` (fraction of SCIENCE fibers to process), `-s STEPS`, `-S`
+(serial: no background steps), `-F` (no forkserver; see below), `-T`, `-P`
+(profile; see below), `-W SECONDS` (wall time above which the checks WARN;
+default: the manifest's `checks.maxWallTime`).
 
 `pipetask` runs with `--no-versions` (recording the package versions runs
 `git diff` on every locally set-up package, which takes several seconds per
@@ -302,12 +308,32 @@ checks:
   these.
 - Any step may have `cameraVisits` (mapping of camera to visits), which
   replaces the step's `visits` for those cameras (e.g., the imagePsf uses an
-  extra arc for b).
+  extra arc for b). A key may also be an arm (e.g., `m`), applying to all the
+  step's cameras of that arm; a camera key takes precedence.
 - Any step may have `config` (list of `label:field=value`), `cameraConfig`
-  (appended when that camera is processed alone), `cameras` (subset of the
-  top-level cameras) and `pipeline` (alternative pipeline yaml).
+  (appended when that camera is processed alone; keys are cameras or arms),
+  `cameras` (subset of the top-level cameras) and `pipeline` (alternative
+  pipeline yaml).
+- A fiberProfiles group may have `cameras` (cameras or arms; default: all the
+  step's cameras). Cameras with the same groups are processed as one
+  fiberProfiles run.
+- Optional `fiberProfilesQa` step: the visits that select the fiberProfiles to
+  measure (default: the first science visit).
+- Optional top-level keys: `title` (for banners and the summary; default
+  `integration test`); `dataRoot` (directory against which the data paths are
+  resolved, which may refer to environment variables; default: the manifest's
+  directory); `calibs` (calibs that the test doesn't build: `nirDark`, a list
+  of `{type: nirDark|nirDark_irp4, path: DIR, cameras: [...]}` read from
+  `DIR/<type>-<camera>.fits`; `makePfsCalibs`, a list of products for
+  `makePfsCalibs.py`).
 - The `observing` step is optional: without it, the fiberNorms visits plus the
   first science visit are used, with `reduceExposure:doApplySkyNorms=False`.
+- `checks.thresholds.<name>` overrides a check threshold: `warn` and/or
+  `fail`, and/or per-arm entries (e.g., `n: {warn: 0.2, fail: 0.4}`) that
+  override those for that arm. Thresholds evaluated on products that combine
+  arms (`goodSpectra`, `badPixels`, `zeroSpectra`, `skyResidual`, `coverage`,
+  `fluxStandards`) can't have per-arm entries. A bad override is a FAIL
+  (`setup.thresholds`).
 - Unknown top-level keys are allowed.
 
 Useful commands:
@@ -318,6 +344,7 @@ pfsManifest.py $M validate           # are all raw and pfsConfig files present?
 pfsManifest.py $M visits science
 pfsManifest.py $M where detectorMap  # butler WHERE clause
 pfsManifest.py $M config bootstrap --camera b1
+pfsManifest.py $M profileRuns        # cameras and defineFiberProfilesInputs.py arguments
 ```
 
 
@@ -367,6 +394,8 @@ pfsPipe2dChecks.py update-baseline --metrics PREFIX/checks/metrics.json \
 ```
 
 Existing per-metric tolerances are kept; new metrics get defaults by name.
+`--exclude GLOB` (repeatable) leaves out matching metrics (and removes them
+from the baseline).
 Commit the updated `baseline.json` to drp_stella_data on the same ticket
 branch as the PR that changes the behaviour, so that Jenkins uses it.
 
@@ -391,3 +420,53 @@ the end. To change the data:
 2. Update `manifest.yaml` (and the provenance table in `README.md`).
 3. Check with `pfsManifest.py manifest.yaml validate`.
 4. Run the integration test, then update the baseline as above.
+
+
+# Weekly test
+
+The weekly test (`weekly/process_weekly.sh`) is a more thorough regression test
+of the week's merged work. It runs the integration test script on a larger set
+of Run 31 data, described by `weekly/manifest.yaml`: spectrographs 1 and 3, arms
+b, r, m and n, all fibers (all four MOD4 fiberProfiles groups), and two science
+fields (specz_cos: b, r, n; GA_calib: b, m, n) to `pfsCoadd`. The n arm is
+expensive to process (ramps), so it uses fewer exposures than the other arms;
+it is not used for the imagePsf or `measureFiberProfiles`. The NIR darks are
+not built (that takes hours), but copied from production calibs; the
+`badRefPixels` and `h4Linearity` come from drp_pfs_data.
+
+```sh
+process_weekly.sh -d /path/to/weekly-data WORKDIR
+```
+
+Options: `-d DATADIR` (default `$PFS_WEEKLY_DATA_DIR`), `-r RERUN` (default
+`weekly`), `-j CORES` (default 16), `-J CORES` (cores per background step;
+default 4), `-K NUM` (background steps at once; default 2), `-W SECONDS`,
+`-s STEPS`, `-V` (verify the data checksums first), and `-S`, `-F`, `-T`, `-P`
+as above. The repo is `WORKDIR/WEEKLY`. Resume a failed run with `-s` as for
+the integration test.
+
+## Weekly data
+
+The data aren't in git (too large); they're in a directory (`DATADIR`) with:
+
+- `raw/sps`, `raw/ramps`, `raw/pfsConfig`: telescope files, unmodified.
+- `calibs/nirDark/<type>-<camera>.fits`: NIR darks.
+- `SHA256SUMS`: checksums of the above.
+
+The raw data are ingested by link, so the directory must outlive the repos
+made from it. To make it (on the Hilo server):
+
+```sh
+weekly/collectWeeklyData.sh [-r /data/raw] DATADIR     # raw data and checksums
+python weekly/fetchNirDarks.py REPO PFS/defaults DATADIR --visit 155085   # NIR darks
+weekly/collectWeeklyData.sh -c DATADIR                 # update the checksums
+```
+
+`collectWeeklyData.sh` copies the raw files that the manifest needs (with
+`pfsManifest.py rawFiles`), finding them by the dates in
+`weekly/run31-visits.txt`; it can be resumed. If the manifest changes, update
+`run31-visits.txt` and run it again.
+
+The regression baseline is `weekly/baseline.json`. It shouldn't include
+the performance metrics, which depend on the machine:
+`pfsPipe2dChecks.py update-baseline --exclude 'perf.*' ...`.
