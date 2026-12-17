@@ -269,26 +269,73 @@ def startFromEnvironment() -> Sampler | None:
     sampler : `Sampler` or `None`
         Sampler that was started, or `None` if sampling wasn't requested.
     """
-    global _sampler
+    return _start(forked=False)
+
+
+def _start(forked: bool) -> Sampler | None:
+    """Start sampling if requested by the environment
+
+    Parameters
+    ----------
+    forked : `bool`
+        Are we in a process just forked from a sampled one?
+
+    Returns
+    -------
+    sampler : `Sampler` or `None`
+        Sampler that was started, or `None` if sampling wasn't requested.
+    """
+    global _sampler, _forkHookRegistered
     directory = os.environ.get(PROFILE_ENV)
     if not directory or _sampler is not None:
         return _sampler
     interval = float(os.environ.get(INTERVAL_ENV) or DEFAULT_INTERVAL)
     sampler = Sampler(interval)
+    pid = os.getpid()
 
     def finish():
+        if os.getpid() != pid:
+            return  # Inherited through a fork; the child has its own sampler
         sampler.stopSampling()
-        if isMultiprocessingHelper(sampler.stacks):
+        if not forked and isMultiprocessingHelper(sampler.stacks):
             return  # Idle for the life of its parent: not interesting
         try:
             sampler.writeToDirectory(directory)
         except Exception as exc:
             print(f"pfs.pipe2d.sampler: unable to write profile to {directory}: {exc}", file=sys.stderr)
 
-    atexit.register(finish)
+    if forked:
+        # Processes forked by multiprocessing (e.g., by a forkserver) leave
+        # with os._exit, skipping atexit, but only after threading's shutdown
+        # (at the end of multiprocessing.Process._bootstrap), which also runs
+        # at a normal exit.
+        registerAtShutdown = getattr(threading, "_register_atexit", None)
+        if registerAtShutdown is None:
+            return None
+        registerAtShutdown(finish)
+    else:
+        atexit.register(finish)
+    if not _forkHookRegistered and hasattr(os, "register_at_fork"):
+        # The sampling thread doesn't survive a fork: start a new sampler
+        os.register_at_fork(after_in_child=_afterFork)
+        _forkHookRegistered = True
     sampler.startSampling()
     _sampler = sampler
     return sampler
+
+
+_forkHookRegistered = False
+"""Have we registered `_afterFork` to run in forked processes?"""
+
+
+def _afterFork() -> None:
+    """Start sampling in a process just forked from a sampled one"""
+    global _sampler
+    _sampler = None
+    try:
+        _start(forked=True)
+    except Exception as exc:  # Never break the program being profiled
+        print(f"pfs.pipe2d.sampler: unable to start sampler after fork: {exc}", file=sys.stderr)
 
 
 def readCollapsed(lines: Iterable[str]) -> Counter[tuple[str, ...]]:

@@ -32,7 +32,7 @@ from pfs.pipe2d.checks.core import (
     Threshold,
     runChecks,
 )
-from pfs.pipe2d.checks.performance import readTimings, selectRuns
+from pfs.pipe2d.checks.performance import StepTiming, readTimings, selectRuns, totalWallTime
 from pfs.pipe2d.checks.regression import compareMetric, defaultTolerance, updateBaseline
 from pfs.pipe2d.checks.report import overallStatus, writeOutputs
 from pfs.pipe2d.manifest import Manifest
@@ -1190,3 +1190,19 @@ def testDetectorMapValidation(manifest, world):
     del world.butler.collectionInfo[f"{RERUN}/detectorMapQa"]
     results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
     assert statusOf(results, "calibQuality.detectorMapValidation") == Status.SKIP
+
+
+def testTotalWallTime():
+    """Overlapping (background) steps aren't double-counted, nor gaps counted"""
+    timings = {
+        "bias": StepTiming("bias", 0, 100, "OK"),
+        "flat": StepTiming("flat", 50, 120, "OK"),  # Background, overlapping bias
+        "dark": StepTiming("dark", 120, 200, "OK"),
+        "observing": StepTiming("observing", 210, 300, "OK"),  # Background, inside science
+        "science": StepTiming("science", 200, 400, "OK"),
+        "export": StepTiming("export", 1000, 1010, "OK"),  # Resumed later
+        "broken": StepTiming("broken", 1010, float("nan"), "FAIL"),
+        "checks": StepTiming("checks", 1010, 1100, "OK"),
+    }
+    assert totalWallTime(timings) == 410
+    assert totalWallTime({}) == 0

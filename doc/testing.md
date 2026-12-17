@@ -64,28 +64,29 @@ test.
 
 ## Steps
 
-Steps run in this order. Each one can be run on its own with `-s`.
+Steps start in this order. Each one can be run on its own with `-s`.
+Steps marked † run in the background (see below).
 
 | Step | What it does | Output collection |
 |---|---|---|
 | `repo` | Creates a new repo (`makePfsTestRepo.py`); **deletes any existing one** | |
 | `ingest` | Ingests raws and pfsConfigs; writes curated calibs | `PFS/raw/sps`, `PFS/raw/pfsConfig`, `PFS/calib` |
-| `flat` | Makes and ingests a fake `fiberFlat` (`makeFakeFlat.py`); certifies it | `$RERUN/fakeFlat` |
+| `flat` † | Makes and ingests a fake `fiberFlat` (`makeFakeFlat.py`); certifies it | `$RERUN/fakeFlat` |
 | `bias` | `bias.yaml`; certify | `$RERUN/bias` |
 | `dark` | `dark.yaml`; certify | `$RERUN/dark` |
-| `bootstrap` | `bootstrap.yaml`, once per camera; certify `detectorMap_bootstrap` | `$RERUN/bootstrap/<camera>` |
+| `bootstrap` | `bootstrap.yaml`, once per camera (in parallel); certify `detectorMap_bootstrap` | `$RERUN/bootstrap/<camera>` |
 | `imagePsf` | `fitImagePsf.yaml#fit`, starting from the bootstrap detectorMap, with boxcar extraction (there are no fiberProfiles yet); certify `imagePsf` (used to correct the trace centroids in the detectorMap fit and the reductions) | `$RERUN/imagePsf` |
 | `detectorMap` | `detectorMap.yaml`, starting from the bootstrap; certify `detectorMap_calib` | `$RERUN/detectorMap` |
 | `fiberProfiles` | `defineFiberProfilesInputs.py` + `fitFiberProfiles.yaml`; certify | `$RERUN/fiberProfiles` |
-| `fiberProfilesQa` | drp_qa: `fiberProfilesQa.yaml` on the certified fiberProfiles | `$RERUN/fiberProfilesQa` |
-| `detectorMapQa` | Validates the certified detectorMap, as drp_qa's `calib detectorMaps measure`: reduces the `detectorMap` exposures with it (`reduceExposure.yaml`, no fiberNorms), then `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats`. It needs the fiberProfiles, so it follows them | `$RERUN/detectorMapQa` |
-| `measureFiberProfiles` | Smoke test of `measureFiberProfiles.yaml` on one bright profile exposure (output renamed `fiberProfiles_measured`, never certified) | `$RERUN/measureFiberProfiles` |
+| `fiberProfilesQa` † | drp_qa: `fiberProfilesQa.yaml` on the certified fiberProfiles | `$RERUN/fiberProfilesQa` |
+| `detectorMapQa` † | Validates the certified detectorMap, as drp_qa's `calib detectorMaps measure`: reduces the `detectorMap` exposures with it (`reduceExposure.yaml`, no fiberNorms), then `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats`. It needs the fiberProfiles, so it follows them | `$RERUN/detectorMapQa` |
+| `measureFiberProfiles` † | Smoke test of `measureFiberProfiles.yaml` on one bright profile exposure (output renamed `fiberProfiles_measured`, never certified) | `$RERUN/measureFiberProfiles` |
 | `fiberNorms` | `fiberNorms.yaml`; certify `fiberNorms_calib` | `$RERUN/fiberNorms` |
-| `fiberNormsQa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the `fiberNorms` exposures | `$RERUN/fiberNormsQa` |
-| `observing` | `observing.yaml` on the manifest's `observing` visits (the quartz and the first science visit; that is also the default if the manifest has no `observing` step) | `$RERUN/observing` |
-| `observingQa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the `observing` exposures | `$RERUN/observingQa` |
+| `fiberNormsQa` † | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the `fiberNorms` exposures | `$RERUN/fiberNormsQa` |
+| `observing` † | `observing.yaml` on the manifest's `observing` visits (the quartz and the first science visit; that is also the default if the manifest has no `observing` step) | `$RERUN/observing` |
+| `observingQa` † | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the `observing` exposures | `$RERUN/observingQa` |
 | `science` | `defineCombination.py` + `science.yaml` (to `pfsCoadd`) | `$RERUN/science` |
-| `scienceQa` | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the science exposures | `$RERUN/scienceQa` |
+| `scienceQa` † | drp_qa: `drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats` on the science exposures | `$RERUN/scienceQa` |
 | `export` | `exportPfsProducts.py` of the science products | `$PREFIX/<DIRNAME>_export` (directory) |
 | `checks` | `pfsPipe2dChecks.py run`; its exit status is the test's | `$PREFIX/checks` |
 
@@ -95,6 +96,18 @@ up. The checks judge each step's measurements separately, so a visit reduced
 by more than one step (e.g., the fiberNorms quartz and the first science visit,
 which the `observing` step also reduces) is judged for each reduction.
 
+Steps off the critical path (†) run in the background, overlapping the steps
+that follow, since nothing downstream reads their products: the fake flat
+(until `bootstrap`, whose ISR applies it), the drp_qa steps,
+`measureFiberProfiles`, and `observing` (with `observingQa`), which is
+independent of `science` (`science.yaml` reduces its exposures itself). The
+`checks` step waits for all of them. A background step's log is only in
+`$PREFIX/logs/<step>.log`, not on the terminal; its start is announced, and its
+end when the driver next waits for it. If the run stops (a failure, or Ctrl-C),
+the background steps are killed. Running steps at the same time takes more
+memory (several `pipetask -j CORES` at once; a `reduceExposure` quantum needs up
+to ~8 GB); `-S` runs everything one step at a time.
+
 Calibs are certified into `PFS/calib` with the manifest's validity window.
 The default rerun is `integration` and the default repo directory is
 `$PREFIX/INTEGRATION`.
@@ -103,7 +116,7 @@ Each step writes its log to `$PREFIX/logs/<step>.log` and appends a line
 (`STEP START END OK|FAIL|SKIP`) to `$PREFIX/timings.tsv`. At the end the script
 prints a table of step times. If a step fails, it names the step and its log,
 and gives the `-s` list to resume from there (including any drp_qa steps that
-failed earlier).
+failed earlier, and background steps that were killed).
 
 
 ## Running by hand
@@ -144,8 +157,20 @@ pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
 
 Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
 `-j CORES` (`-c` is a deprecated alias), `-G`, `-m MANIFEST`, `-f FRACTION`
-(fraction of SCIENCE fibers to process), `-s STEPS`, `-T`, `-P` (profile;
+(fraction of SCIENCE fibers to process), `-s STEPS`, `-S` (serial: no
+background steps), `-F` (forkserver; see below), `-T`, `-P` (profile;
 see below).
+
+`pipetask` runs with `--no-versions` (recording the package versions runs
+`git diff` on every locally set-up package, which takes several seconds per
+run); instead, the set-up packages are listed once in
+`$PREFIX/logs/versions.txt`. If obs_lsst is set up (it's an optional dependency of cp_pipe), the
+script unsets it up, as every `butler` command would import it.
+
+`-F` has `pipetask` start its processes with a forkserver
+(`--start-method forkserver`) rather than spawning each one: spawning a
+process re-imports `pipetask` and the pipeline's modules (several seconds), and
+`pipetask` starts them one at a time. This is new, so it's optional for now.
 
 A failure of `measureFiberProfiles`, a drp_qa step (`*Qa`) or `export` doesn't stop the run, but
 makes the exit status nonzero (and the checks report the failed step).
@@ -199,15 +224,16 @@ pfsProfileReport.py PREFIX/profile --label FitImagePsfTask
 
 Notes:
 
-- Times are summed over processes, so with `-j` they add up to more than the
-  elapsed time. Idle processes count too (e.g., the `pipetask` parent waiting
+- Times are summed over processes, so with `-j` (and background steps) they
+  add up to more than the elapsed time. Idle processes count too (e.g., the `pipetask` parent waiting
   for its children); each process is labelled (by task, or by program), so
   they're easy to tell apart.
 - Only the main thread is sampled. While a C++ call holds the GIL, the
   sampler can't run; that time goes to the stack when the sampler next runs.
 - The sampler starts from a `usercustomize` module in
   `$PFS_PIPE2D_DIR/etc/profiling`, put on the `PYTHONPATH`; user site
-  customization must be enabled (no `PYTHONNOUSERSITE`). To profile anything
+  customization must be enabled (no `PYTHONNOUSERSITE`). With `-F`, the
+  sampler restarts in each process forked by the forkserver. To profile anything
   else: `PYTHONPATH=$PFS_PIPE2D_DIR/etc/profiling:$PYTHONPATH
   PFS_PIPE2D_PROFILE=/path/to/profiles COMMAND`.
 
@@ -305,7 +331,7 @@ tiers:
 | `sanity` | Pixel checks on pfsMerged, pfsArm, pfsCalibrated, pfsCoadd (unmasked fraction over b+r, finite positive variance, sky, LSF); flux standards fitted by fitFluxReference |
 | `calibQuality` | imagePsf size, and that the detectorMap fit corrected its traces with it; detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening); fiberProfiles coverage; fiberNorms |
 | `drpQa` | drp_qa's own `gate` per image of each per-exposure `*Qa` step; `reductionStats`; fiberProfilesQa wing excess (WARN at most); slit offset outliers (per MTP ferrule, drp_qa's `flagOutliers`) of the certified detectorMap. SKIP if drp_qa isn't set up |
-| `performance` | Step status and wall time from `timings.tsv` (total over `maxWallTime` is a WARN); per-task CPU and max RSS |
+| `performance` | Step status and wall time from `timings.tsv` (the total is the time covered by the steps, which may overlap; over `maxWallTime` is a WARN); per-task CPU and max RSS |
 | `regression` | Metrics against `checks/baseline.json` |
 
 Statuses: `PASS`, `WARN`, `FAIL`, `SKIP` (couldn't be evaluated). The exit

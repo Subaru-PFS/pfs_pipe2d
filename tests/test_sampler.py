@@ -1,6 +1,7 @@
 """Tests for pfs.pipe2d.sampler"""
 
 import io
+import multiprocessing
 import os
 import site
 import subprocess
@@ -118,6 +119,7 @@ def testReport(tmp_path):
 
 CHILD_SCRIPT = """
 import multiprocessing
+import sys
 import time
 
 
@@ -137,7 +139,7 @@ def work():
 
 
 if __name__ == "__main__":
-    process = multiprocessing.get_context("spawn").Process(target=work)
+    process = multiprocessing.get_context(sys.argv[1]).Process(target=work)
     process.start()
     process.join()
     busy(0.2)
@@ -145,8 +147,15 @@ if __name__ == "__main__":
 
 
 @pytest.mark.skipif(not site.ENABLE_USER_SITE, reason="user site customization is disabled")
-def testEnvironment(tmp_path):
-    """Setting the environment profiles every process, including spawned ones"""
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def testEnvironment(tmp_path, method):
+    """Setting the environment profiles every process, including children
+
+    Children may be spawned, or forked by a forkserver (in which case they
+    exit without running atexit handlers).
+    """
+    if method not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"Start method {method} is not available")
     script = tmp_path / "script.py"
     script.write_text(textwrap.dedent(CHILD_SCRIPT))
     profiles = tmp_path / "profiles"
@@ -155,9 +164,9 @@ def testEnvironment(tmp_path):
     env["PYTHONPATH"] = os.pathsep.join(
         [os.path.abspath(PROFILING_DIR)] + [path for path in sys.path if path]
     )
-    subprocess.run([sys.executable, str(script)], env=env, check=True, timeout=60)
+    subprocess.run([sys.executable, str(script), method], env=env, check=True, timeout=60)
     files = sorted(os.listdir(profiles))
-    # Not the multiprocessing resource tracker: it's only idle
+    # Not the multiprocessing resource tracker or forkserver: they're only idle
     assert len(files) == 2, files
     assert any(name.startswith("script.py.") for name in files)
     assert any(name.startswith("multiprocessing.") for name in files)
@@ -168,7 +177,7 @@ def testEnvironment(tmp_path):
 
     # Without the environment variable, nothing is written
     del env[PROFILE_ENV]
-    subprocess.run([sys.executable, str(script)], env=env, check=True, timeout=60)
+    subprocess.run([sys.executable, str(script), method], env=env, check=True, timeout=60)
     assert sorted(os.listdir(profiles)) == files
 
 

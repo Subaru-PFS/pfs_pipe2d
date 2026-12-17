@@ -12,7 +12,9 @@
 #
 # The work is divided into steps, which can be run individually (-s) so that a
 # failed run can be resumed. Each step records its wall time in
-# $PREFIX/timings.tsv and writes its log to $PREFIX/logs/<step>.log.
+# $PREFIX/timings.tsv and writes its log to $PREFIX/logs/<step>.log. Steps
+# off the critical path run in the background (see BACKGROUND_GROUPS), unless
+# -S.
 #
 # Rerunning a step: before a step runs, its output collections ($RERUN/<step>
 # and their RUN children) are removed from this test's own datastore. Removing
@@ -38,7 +40,6 @@ fi
 
 # Each drp_qa step (*Qa) follows the step whose products it measures, as soon
 # as it can.
-# (detectorMapQa needs the fiberProfiles, so it follows fiberProfilesQa.)
 ALL_STEPS="repo ingest flat bias dark bootstrap imagePsf detectorMap"
 ALL_STEPS+=" fiberProfiles fiberProfilesQa detectorMapQa measureFiberProfiles fiberNorms fiberNormsQa"
 ALL_STEPS+=" observing observingQa"
@@ -47,12 +48,29 @@ ALL_STEPS+=" science scienceQa export checks"
 NONFATAL_STEPS="detectorMapQa fiberProfilesQa measureFiberProfiles fiberNormsQa observingQa scienceQa export"
 SKIP_STATUS=99  # Exit status a step uses to report that it was skipped
 
+# Steps off the critical path run in the background (unless -S), so they
+# overlap the steps that follow them. Each group (comma-separated) runs in
+# order in a single background job, started when the driver reaches its first
+# step. Nothing downstream reads their products, except as listed by
+# 'waitsFor' (below) and the checks, which wait for all of them.
+BACKGROUND_GROUPS="flat fiberProfilesQa detectorMapQa measureFiberProfiles fiberNormsQa"
+BACKGROUND_GROUPS+=" observing,observingQa scienceQa"
+
+# Print the background steps that must finish before a step can start
+waitsFor() {
+    case $1 in
+        repo|ingest|flat|bias|dark) ;;
+        checks) echo "${BACKGROUND_GROUPS//,/ }" ;;
+        *) echo flat ;;  # From bootstrap on, ISR applies the fiberFlat
+    esac
+}
+
 usage() {
     cat >&2 <<EOF
 Exercise the PFS 2D pipeline code on real data
 
 Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
-          [-f FRACTION] [-s STEPS] [-T] [-P] PREFIX
+          [-f FRACTION] [-s STEPS] [-S] [-F] [-T] [-P] PREFIX
 
     -b BRANCH   : branch of drp_stella_data to use (default: master)
     -r RERUN    : rerun name to use (default: 'integration')
@@ -70,6 +88,11 @@ Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-G] [-m MANIFEST]
                   ${ALL_STEPS// /,}
                   (a failure of ${NONFATAL_STEPS// /, } doesn't stop the run,
                   but makes the exit status nonzero)
+    -S          : run every step in the foreground, one at a time, rather
+                  than running ${BACKGROUND_GROUPS// /, } in the background
+                  (less memory, but slower; logs on the terminal)
+    -F          : have pipetask start its processes with a forkserver rather
+                  than spawning each one (faster start-up)
     -T          : don't run the checks
     -P          : profile the Python processes with a wall-clock sampler
                   (profiles in PREFIX/profile/STEP; summary in
@@ -99,7 +122,9 @@ STEPS=  # Steps to run (comma-separated)
 DO_CHECKS=true  # Run the checks?
 FIBER_FRACTION=  # Fraction of SCIENCE fibers to keep (default from the manifest)
 PROFILE=false  # Profile the Python processes?
-while getopts ":b:c:d:f:Ghj:m:Pr:s:T" opt; do
+SERIAL=false  # Run every step in the foreground?
+FORKSERVER=false  # Use a forkserver for pipetask's processes?
+while getopts ":b:c:d:Ff:Ghj:m:Pr:Ss:T" opt; do
     case "${opt}" in
         b)
             BRANCH=${OPTARG}
@@ -113,6 +138,9 @@ while getopts ":b:c:d:f:Ghj:m:Pr:s:T" opt; do
             ;;
         f)
             FIBER_FRACTION=${OPTARG}
+            ;;
+        F)
+            FORKSERVER=true
             ;;
         G)
             USE_GIT=false
@@ -131,6 +159,9 @@ while getopts ":b:c:d:f:Ghj:m:Pr:s:T" opt; do
             ;;
         s)
             STEPS=${OPTARG}
+            ;;
+        S)
+            SERIAL=true
             ;;
         T)
             DO_CHECKS=false
@@ -180,6 +211,12 @@ if ! type setup >/dev/null 2>&1 && [[ -n "${EUPS_DIR:-}" ]]; then
     # The eups shell functions aren't always exported
     # shellcheck disable=SC1091
     source "$EUPS_DIR/bin/setups.sh"
+fi
+# obs_lsst (an optional dependency of cp_pipe) provides 'butler' subcommands,
+# so every 'butler' command imports it (2-3 s); we don't need it.
+if eups list -s obs_lsst >/dev/null 2>&1; then
+    echo "Unsetting up obs_lsst (not needed; slows down every butler command)"
+    unsetup -j obs_lsst
 fi
 # Check for the commands we need up front, rather than hours into the run
 requiredCommands() {
@@ -288,8 +325,14 @@ else
     [[ -e "$DATASTORE/butler.yaml" ]] || die "Datastore $DATASTORE doesn't exist: run the 'repo' step"
 fi
 
+# --no-versions: recording the package versions takes several seconds per run
+# (it runs 'git diff' on each locally set-up package); we record the set-up
+# packages once instead (logs/versions.txt).
 PIPETASK=(pipetask --long-log --log-level pfs=INFO run --register-dataset-types --fail-fast -j "$CORES"
-          -b "$DATASTORE" --instrument "$INSTRUMENT")
+          --no-versions -b "$DATASTORE" --instrument "$INSTRUMENT")
+if $FORKSERVER; then
+    PIPETASK+=(--start-method forkserver)
+fi
 
 cat <<EOF
 PFS integration test
@@ -299,6 +342,8 @@ PFS integration test
     cameras:    $CAMERAS
     validity:   $BEGIN .. $END
     cores:      $CORES
+    background: $($SERIAL && echo none || echo "${BACKGROUND_GROUPS// /, }")
+    forkserver: $FORKSERVER
     steps:     $SELECTED
 EOF
 
@@ -575,14 +620,36 @@ step_bootstrap() {
     cameras=$(manifest cameras --step bootstrap)
     pipeline=$(pipelineFor bootstrap "$DRP_STELLA_DIR/pipelines/bootstrap.yaml")
     cleanCollections "$RERUN/bootstrap"
+    # The cameras are independent, so we run them at the same time (unless -S),
+    # labelling their output. Background jobs ignore SIGINT, so kill them if
+    # we're stopped (we're in a subshell, so the trap is ours alone).
+    local pids=() pid failed=0
+    trap 'for pid in "${pids[@]}"; do isRunning "$pid" && killTree "$pid"; done' EXIT
     for camera in $cameras; do
         where=$(manifest where bootstrap --camera "$camera")
         args=$(configArgs bootstrap "$camera")
         readLines config "$args"
-        run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/bootstrap/$camera" -p "$pipeline" -d "$where" \
-            "${config[@]}"
-        certify "$RERUN/bootstrap/$camera" detectorMap_bootstrap
+        if $SERIAL; then
+            bootstrapCamera "$camera" "$pipeline" "$where" "${config[@]}"
+        else
+            # A subshell, so $! is the parent of the whole pipeline
+            (bootstrapCamera "$camera" "$pipeline" "$where" "${config[@]}" 2>&1 | sed -u "s/^/[$camera] /") &
+            pids+=($!)
+        fi
     done
+    for pid in "${pids[@]}"; do
+        wait "$pid" || failed=$((failed + 1))
+    done
+    trap - EXIT
+    [[ $failed -eq 0 ]] || die "bootstrap failed for $failed camera(s)"
+}
+
+# Usage: bootstrapCamera CAMERA PIPELINE WHERE [CONFIG...]
+bootstrapCamera() {
+    local camera=$1 pipeline=$2 where=$3
+    shift 3
+    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/bootstrap/$camera" -p "$pipeline" -d "$where" "$@"
+    certify "$RERUN/bootstrap/$camera" detectorMap_bootstrap
 }
 
 # The imagePsf (2D PSF of the camera, from isolated arc lines) is used to
@@ -877,8 +944,14 @@ STEP_NAMES=()  # Steps run in this invocation
 STEP_SECONDS=()  # Wall time of each step
 STEP_STATUSES=()  # Status of each step: OK, FAIL or SKIP
 NONFATAL_FAILED=()  # Non-fatal steps that failed
-CURRENT_STEP=  # Step currently running
+KILLED=()  # Background steps killed because the run stopped
+FATAL_FAILED=  # Fatal step that failed in the background
+CURRENT_STEP=  # Foreground step currently running
 CURRENT_START=  # Start time of current step (epoch seconds)
+BACKGROUND_PIDS=()  # Process IDs of the running background groups
+BACKGROUND_RUNNING=()  # Those groups (comma-separated steps)
+STARTED_GROUPS=" "  # Background groups started
+BACKGROUND_DIR="$PREFIX/background"  # Progress of the background groups
 START_TIME=$(date +%s)
 
 # Record timing of a step in this invocation and in the timings file
@@ -890,12 +963,227 @@ recordStep() {
     printf '%s\t%d\t%d\t%s\n' "$1" "$2" "$3" "$4" >> "$TIMINGS"
 }
 
+# Usage: banner TEXT...
+banner() {
+    echo "==================== $(date '+%Y-%m-%d %H:%M:%S') $* ===================="
+}
+
+# Usage: statusName EXIT_STATUS
+statusName() {
+    case $1 in
+        0) echo OK ;;
+        "$SKIP_STATUS") echo SKIP ;;
+        *) echo FAIL ;;
+    esac
+}
+
+# Run a step in a subshell, so 'set -e' applies inside it
+#
+# Don't call this in a conditional context (e.g., 'runStep NAME || ...'):
+# 'set -e' would be ignored inside the step.
+# Usage: runStep NAME
+runStep() {
+    (
+        set -e
+        if $PROFILE; then
+            rm -rf "${PROFILE_DIR:?}/$1"
+            export PFS_PIPE2D_PROFILE="$PROFILE_DIR/$1"
+        fi
+        "step_$1"
+    )
+}
+
+# Note that a step failed, and whether that stops the run
+# Usage: stepFailed NAME
+stepFailed() {
+    if [[ " $NONFATAL_STEPS " == *" $1 "* ]]; then
+        warn "Step $1 failed; carrying on, but the final status will be nonzero"
+        NONFATAL_FAILED+=("$1")
+        return 0
+    fi
+    return 1
+}
+
+# Print the background group containing a step, if any (and not -S)
+# Usage: groupOf NAME
+groupOf() {
+    local group
+    $SERIAL && return 0
+    for group in $BACKGROUND_GROUPS; do
+        if [[ ",$group," == *",$1,"* ]]; then
+            echo "$group"
+            return 0
+        fi
+    done
+}
+
+# Run the selected steps of a background group in order, writing their
+# progress to a file (read by recordGroup)
+#
+# The rest of the group is skipped after a fatal failure.
+# Usage: runGroup GROUP PROGRESS_FILE
+runGroup() {
+    local name start status stepStatus
+    for name in ${1//,/ }; do
+        isSelected "$name" || continue
+        start=$(date +%s)
+        printf 'START\t%s\t%d\n' "$name" "$start" >> "$2"
+        set +e
+        runStep "$name" > "$LOGDIR/$name.log" 2>&1
+        status=$?
+        set -e
+        stepStatus=$(statusName "$status")
+        printf 'END\t%s\t%d\t%d\t%s\n' "$name" "$start" "$(date +%s)" "$stepStatus" >> "$2"
+        if [[ "$stepStatus" == FAIL && " $NONFATAL_STEPS " != *" $name "* ]]; then
+            return 1
+        fi
+    done
+}
+
+# Start a background group
+# Usage: startGroup GROUP
+startGroup() {
+    local group=$1 name names=
+    for name in ${group//,/ }; do
+        isSelected "$name" && names+=" $name"
+    done
+    echo
+    banner "START${names} (in the background; log in $LOGDIR/<step>.log)"
+    : > "$BACKGROUND_DIR/${group//,/+}"
+    runGroup "$group" "$BACKGROUND_DIR/${group//,/+}" &
+    BACKGROUND_PIDS+=($!)
+    BACKGROUND_RUNNING+=("$group")
+    STARTED_GROUPS+="$group "
+}
+
+# Record the steps of a finished (or killed) background group
+# Usage: recordGroup GROUP KILLED
+recordGroup() {
+    local group=$1 killed=$2 kind name start end status pending= pendingStart= started=" "
+    while IFS=$'\t' read -r kind name start end status; do
+        case $kind in
+            START)
+                pending=$name
+                pendingStart=$start
+                started+="$name "
+                ;;
+            END)
+                pending=
+                recordStep "$name" "$start" "$end" "$status"
+                banner "END $name: $status ($((end - start)) s; background; log in $LOGDIR/$name.log)"
+                if [[ "$status" == FAIL ]] && ! stepFailed "$name"; then
+                    FATAL_FAILED=${FATAL_FAILED:-$name}
+                fi
+                ;;
+        esac
+    done < "$BACKGROUND_DIR/${group//,/+}"
+    if [[ -n "$pending" ]]; then
+        end=$(date +%s)
+        recordStep "$pending" "$pendingStart" "$end" FAIL
+        if $killed; then
+            banner "END $pending: KILLED ($((end - pendingStart)) s; background; log in $LOGDIR/$pending.log)"
+            KILLED+=("$pending")
+        else
+            banner "END $pending: FAIL ($((end - pendingStart)) s; background; log in $LOGDIR/$pending.log)"
+            stepFailed "$pending" || FATAL_FAILED=${FATAL_FAILED:-$pending}
+        fi
+    fi
+    if $killed; then
+        # Steps of the group that never started need to be run too
+        for name in ${group//,/ }; do
+            if isSelected "$name" && [[ "$started" != *" $name "* ]]; then
+                KILLED+=("$name")
+            fi
+        done
+    fi
+}
+
+# Wait for the background groups containing any of the named steps, and record
+# their steps
+# Usage: joinSteps NAME...
+joinSteps() {
+    local ii name group wanted pids=() groups=()
+    for ((ii = 0; ii < ${#BACKGROUND_PIDS[@]}; ii++)); do
+        [[ -n "${BACKGROUND_PIDS[$ii]}" ]] || continue  # Already joined
+        group=${BACKGROUND_RUNNING[$ii]}
+        wanted=false
+        for name in "$@"; do
+            [[ ",$group," == *",$name,"* ]] && wanted=true
+        done
+        if $wanted; then
+            wait "${BACKGROUND_PIDS[$ii]}" || true
+            # No longer running: if we're interrupted while recording or
+            # waiting for the next, killBackground mustn't record it again
+            BACKGROUND_PIDS[ii]=
+            BACKGROUND_RUNNING[ii]=
+            recordGroup "$group" false
+        else
+            pids+=("${BACKGROUND_PIDS[$ii]}")
+            groups+=("$group")
+        fi
+    done
+    BACKGROUND_PIDS=("${pids[@]}")
+    BACKGROUND_RUNNING=("${groups[@]}")
+}
+
+# Print the descendants of a process
+# Usage: descendants PID
+descendants() {
+    local child
+    for child in $(ps -A -o pid=,ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
+        echo "$child"
+        descendants "$child"
+    done
+}
+
+# Kill a process and its descendants
+#
+# We stop them first, so that none starts another process meanwhile.
+# Usage: killTree PID
+killTree() {
+    local pids
+    pids="$1 $(descendants "$1")"
+    # shellcheck disable=SC2086
+    kill -STOP $pids 2>/dev/null || true
+    pids="$1 $(descendants "$1")"
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null || true
+    # shellcheck disable=SC2086
+    kill -CONT $pids 2>/dev/null || true
+}
+
+# Is a background job of this shell still running?
+# (Checking with 'jobs', not 'kill -0', which could find a reused process ID)
+# Usage: isRunning PID
+isRunning() {
+    [[ " $(jobs -pr | tr '\n' ' ') " == *" $1 "* ]]
+}
+
+# Kill the running background groups (the run is stopping), and record them
+killBackground() {
+    local ii
+    for ((ii = 0; ii < ${#BACKGROUND_PIDS[@]}; ii++)); do
+        [[ -n "${BACKGROUND_PIDS[$ii]}" ]] || continue  # Already joined
+        if isRunning "${BACKGROUND_PIDS[$ii]}"; then
+            echo "Killing background step(s) ${BACKGROUND_RUNNING[$ii]//,/, }"
+            killTree "${BACKGROUND_PIDS[$ii]}"
+        fi
+        wait "${BACKGROUND_PIDS[$ii]}" 2>/dev/null || true
+        recordGroup "${BACKGROUND_RUNNING[$ii]}" true
+    done
+    BACKGROUND_PIDS=()
+    BACKGROUND_RUNNING=()
+}
+
 summary() {
-    local status=$? ii total=0 failed= name names
+    local status=$? ii total=0 fatal=() from= name names
     if [[ -n "$CURRENT_STEP" ]]; then
         # Interrupted
         recordStep "$CURRENT_STEP" "$CURRENT_START" "$(date +%s)" FAIL
         CURRENT_STEP=
+    fi
+    if [[ ${#BACKGROUND_PIDS[@]} -gt 0 ]]; then
+        killBackground
     fi
     echo
     echo "==================== Integration test summary ===================="
@@ -904,12 +1192,19 @@ summary() {
         name=${STEP_NAMES[$ii]}
         printf '%-21s %8d  %s\n' "$name" "${STEP_SECONDS[$ii]}" "${STEP_STATUSES[$ii]}"
         total=$((total + STEP_SECONDS[ii]))
-        if [[ "${STEP_STATUSES[$ii]}" == FAIL && -z "$failed" && " ${NONFATAL_FAILED[*]} " != *" $name "* ]]
+        if [[ "${STEP_STATUSES[$ii]}" == FAIL && " ${NONFATAL_FAILED[*]} ${KILLED[*]} " != *" $name "* ]]
         then
-            failed=$name  # The step that stopped the run
+            fatal+=("$name")  # Stopped the run (a background one may have failed meanwhile)
         fi
     done
-    printf '%-21s %8d\n' TOTAL "$total"
+    # Resume from the earliest step that failed or was killed
+    for name in $ALL_STEPS; do
+        if [[ " ${fatal[*]} ${KILLED[*]} " == *" $name "* ]]; then
+            from=$name
+            break
+        fi
+    done
+    printf '%-21s %8d  (summed over steps, some of which overlap)\n' TOTAL "$total"
     if $PROFILE && [[ -d "$PROFILE_DIR" ]]; then
         unset PFS_PIPE2D_PROFILE
         if pfsProfileReport.py "$PROFILE_DIR" > "$PROFILE_DIR/report.txt"; then
@@ -922,9 +1217,15 @@ summary() {
     for name in "${NONFATAL_FAILED[@]}"; do
         echo "Non-fatal step '$name' FAILED; see $LOGDIR/$name.log"
     done
-    if [[ -n "$failed" ]]; then
-        echo "FAILED in step '$failed'; see $LOGDIR/$failed.log"
-        echo "Once fixed, resume with: -s $(resumeSteps "$failed" "${NONFATAL_FAILED[@]}")"
+    for name in "${KILLED[@]}"; do
+        echo "Background step '$name' was killed (or never started) when the run stopped"
+    done
+    for name in "${fatal[@]}"; do
+        echo "FAILED in step '$name'; see $LOGDIR/$name.log"
+    done
+    if [[ -n "$from" ]]; then
+        echo "Once fixed, resume with:" \
+            "-s $(resumeSteps "$from" "${fatal[@]}" "${NONFATAL_FAILED[@]}" "${KILLED[@]}")"
         [[ $status -ne 0 ]] || status=1
     elif [[ ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
         echo "FAILED in non-fatal step(s): ${NONFATAL_FAILED[*]}"
@@ -968,6 +1269,9 @@ if isSelected repo && [[ -e "$TIMINGS" ]]; then
     mv "$TIMINGS" "$TIMINGS.prev"
 fi
 mkdir -p "$LOGDIR"
+eups list -s > "$LOGDIR/versions.txt" 2>&1 || warn "Unable to record the package versions"
+rm -rf "$BACKGROUND_DIR"
+mkdir -p "$BACKGROUND_DIR"
 if $PROFILE; then
     # Python imports usercustomize at startup, if user site customization is enabled
     python -c 'import site, sys; sys.exit(not site.ENABLE_USER_SITE)' ||
@@ -980,39 +1284,40 @@ fi
 
 for name in $ALL_STEPS; do
     isSelected "$name" || continue
+    # Wait for the background steps that this one needs
+    waits=$(waitsFor "$name")
+    if [[ -n "$waits" ]]; then
+        # shellcheck disable=SC2086
+        joinSteps $waits
+        [[ -z "$FATAL_FAILED" ]] || exit 1
+    fi
+
+    group=$(groupOf "$name")
+    if [[ -n "$group" ]]; then
+        [[ "$STARTED_GROUPS" == *" $group "* ]] || startGroup "$group"
+        continue
+    fi
+
     echo
-    echo "==================== $(date '+%Y-%m-%d %H:%M:%S') START $name ===================="
+    banner "START $name"
     CURRENT_STEP=$name
     CURRENT_START=$(date +%s)
-    if $PROFILE; then
-        rm -rf "${PROFILE_DIR:?}/$name"
-        export PFS_PIPE2D_PROFILE="$PROFILE_DIR/$name"
-    fi
-    # Run in a subshell, so 'set -e' applies inside the step (it wouldn't in
-    # a conditional context).
     set +e
-    ( set -e; "step_$name" ) 2>&1 | tee "$LOGDIR/$name.log"
+    runStep "$name" 2>&1 | tee "$LOGDIR/$name.log"
     status=${PIPESTATUS[0]}
     set -e
     end=$(date +%s)
     CURRENT_STEP=
-    case $status in
-        0) stepStatus=OK ;;
-        "$SKIP_STATUS") stepStatus=SKIP ;;
-        *) stepStatus=FAIL ;;
-    esac
+    stepStatus=$(statusName "$status")
     recordStep "$name" "$CURRENT_START" "$end" "$stepStatus"
-    echo "==================== $(date '+%Y-%m-%d %H:%M:%S') END $name: $stepStatus" \
-         "($((end - CURRENT_START)) s) ===================="
-    if [[ "$stepStatus" == FAIL ]]; then
-        if [[ " $NONFATAL_STEPS " == *" $name "* ]]; then
-            warn "Step $name failed; carrying on, but the final status will be nonzero"
-            NONFATAL_FAILED+=("$name")
-        else
-            exit "$status"
-        fi
+    banner "END $name: $stepStatus ($((end - CURRENT_START)) s)"
+    if [[ "$stepStatus" == FAIL ]] && ! stepFailed "$name"; then
+        exit "$status"
     fi
 done
+# shellcheck disable=SC2086
+joinSteps ${BACKGROUND_GROUPS//,/ }
+[[ -z "$FATAL_FAILED" ]] || exit 1
 if [[ ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
     exit 1
 fi

@@ -113,8 +113,30 @@ def _formatDuration(seconds: float) -> str:
 
 
 def totalWallTime(timings: dict[str, StepTiming]) -> float:
-    """Return the total wall time of the steps (excluding ``checks``)"""
-    return sum(timing.wall for name, timing in timings.items() if name != "checks" and isFinite(timing.wall))
+    """Return the total wall time of the steps (excluding ``checks``)
+
+    Some steps run at the same time (in the background), so this is the
+    length of the union of the steps' intervals, not the sum of their wall
+    times. Gaps between the steps (e.g., between a failed run and its
+    resumption) don't count.
+    """
+    intervals = sorted(
+        (timing.start, timing.end)
+        for name, timing in timings.items()
+        if name != "checks" and isFinite(timing.wall)
+    )
+    total = 0.0
+    current: tuple[float, float] | None = None
+    for start, end in intervals:
+        if current is not None and start <= current[1]:
+            current = (current[0], max(current[1], end))
+            continue
+        if current is not None:
+            total += current[1] - current[0]
+        current = (start, end)
+    if current is not None:
+        total += current[1] - current[0]
+    return total
 
 
 @register("performance", "wallTime", needsButler=False)
