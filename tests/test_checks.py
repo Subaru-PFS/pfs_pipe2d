@@ -749,6 +749,7 @@ def testCalibQuality(manifest, world):
     )
     adjust = copy.deepcopy(world.get("reduceExposure_metadata", visit=21, arm="b"))
     adjust["reduceExposure"]["detectorMapAdjustment"] = "failed"
+    adjust["reduceExposure:adjustDetectorMap"]["numGoodLines"] = 0  # Science should always have lines
     world.replace(adjust, "reduceExposure_metadata", visit=21, arm="b")
     world.get("detectorMapLines", arm="b").status[:50] = 0  # 10 fibers unused
     results = runChecks(makeContext(manifest, world.butler), tiers=["calibQuality"])
@@ -1186,6 +1187,35 @@ def testDetectorMapValidation(manifest, world):
     world.replace(failed, "reduceExposure_metadata", step="detectorMapQa", visit=11, arm="r")
     results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
     assert statusOf(results, "calibQuality.detectorMapValidation.11.r1") == Status.WARN
+    # A lamp without lines in an arm
+    noLines = {
+        "reduceExposure": {"detectorMapAdjustment": "failed"},
+        "reduceExposure:adjustDetectorMap": dict(numGoodLines=0),
+    }
+    world.replace(noLines, "reduceExposure_metadata", step="detectorMapQa", visit=11, arm="r")
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert statusOf(results, "calibQuality.detectorMapValidation.11.r1") == Status.SKIP
+    # A trace: x is measured, y isn't
+    traces = {
+        "reduceExposure": {"detectorMapAdjustment": "applied"},
+        "reduceExposure:adjustDetectorMap": dict(
+            reservedXRobustRms=0.02,
+            reservedYRobustRms=float("nan"),
+            reservedXSoften=0.005,
+            reservedYSoften=float("nan"),
+            speciesName=["Trace"],
+        ),
+    }
+    world.replace(traces, "reduceExposure_metadata", step="detectorMapQa", visit=10, arm="b")
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.rmsX") == Status.PASS
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.rmsY") == Status.SKIP
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.softenY") == Status.SKIP
+    # ... unless there are lines, so y should have been measured
+    traces["reduceExposure:adjustDetectorMap"]["speciesName"] = ["Trace", "NeI"]
+    world.replace(traces, "reduceExposure_metadata", step="detectorMapQa", visit=10, arm="b")
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.rmsY") == Status.FAIL
     # Without drp_qa, the step doesn't run
     del world.butler.collectionInfo[f"{RERUN}/detectorMapQa"]
     results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")

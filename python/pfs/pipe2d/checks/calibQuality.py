@@ -104,6 +104,37 @@ def getMetadataValue(metadata: Any, section: str, key: str) -> float:
     return float(value) if isFinite(value) else float("nan")
 
 
+def getMetadataStrings(metadata: Any, section: str, key: str) -> list[str]:
+    """Return an array of strings from a section of task metadata
+
+    Parameters
+    ----------
+    metadata : `lsst.pipe.base.TaskMetadata` or `dict`
+        Task metadata.
+    section : `str`
+        Name of the section (e.g., ``reduceExposure:adjustDetectorMap``).
+    key : `str`
+        Key within the section.
+
+    Returns
+    -------
+    values : `list` [`str`]
+        The values, or an empty list if not present.
+    """
+    try:
+        values = metadata[section]
+    except KeyError:
+        return []
+    getter = getattr(values, "getArray", None)
+    try:
+        value = getter(key) if getter is not None else values[key]
+    except (KeyError, TypeError):
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [str(vv) for vv in value]
+
+
 def _rmsResults(
     context: Context, prefix: str, label: str, metadata: Any, section: str, camera: str, thresholdPrefix: str
 ) -> Iterator[Result]:
@@ -115,21 +146,30 @@ def _rmsResults(
     characterizes systematic problems with the model.
 
     ``thresholdPrefix`` is ``detectorMap`` or ``adjust``.
+
+    A fit to traces alone (e.g., the adjustment of a quartz) doesn't measure
+    anything in y, so the y statistics are skipped.
     """
     kmsPerPix = KMS_PER_PIX.get(camera[0], float("nan"))
+    species = getMetadataStrings(metadata, section, "speciesName")
+    tracesOnly = len(species) > 0 and set(species) == {"Trace"}
     for quantity, description in (("RobustRms", "robust RMS"), ("Soften", "softening")):
         thresholdName = "Rms" if quantity == "RobustRms" else "Soften"
         for axis in ("X", "Y"):
             value = getMetadataValue(metadata, section, f"reserved{axis}{quantity}")
             if not isFinite(value):
                 value = getMetadataValue(metadata, section, f"fit{axis}{quantity}")
+            name = f"{camera}.{thresholdName.lower()}{axis}"
+            if axis == "Y" and tracesOnly and not isFinite(value):
+                yield Result(Status.SKIP, f"{label}: traces only, so y {description} not measured", name=name)
+                continue
             context.addMetric(f"{prefix}.reserved{axis}{quantity}", value)
             key = f"{thresholdPrefix}{thresholdName}{axis}"
             threshold = context.threshold(key, THRESHOLDS[key])
             message = threshold.describe(value, f"{label} reserved {axis.lower()} {description}")
             if axis == "Y" and isFinite(value):
                 message += f"; approx {value * kmsPerPix:.2g} km/s"
-            yield Result(threshold.status(value), message, name=f"{camera}.{thresholdName.lower()}{axis}")
+            yield Result(threshold.status(value), message, name=name)
 
 
 @register("calibQuality", "detectorMap")
@@ -200,7 +240,9 @@ def _fiberFraction(context: Context, camera: str) -> Result:
     )
 
 
-def _adjustmentResults(context: Context, step: str, visits: list[int], prefix: str) -> Iterator[Result]:
+def _adjustmentResults(
+    context: Context, step: str, visits: list[int], prefix: str, allowNoLines: bool = False
+) -> Iterator[Result]:
     """Check the detectorMap adjustments of the reductions of a step
 
     Parameters
@@ -213,6 +255,10 @@ def _adjustmentResults(context: Context, step: str, visits: list[int], prefix: s
         Visits reduced by the step.
     prefix : `str`
         Prefix for the metric names.
+    allowNoLines : `bool`
+        Is it acceptable for an exposure to have no usable lines (e.g., an
+        arc whose lamp has no lines in an arm)? If so, a failed adjustment
+        with no good lines is skipped rather than a warning.
     """
     refs = context.queryStep("reduceExposure_metadata", step, visit=visits)
     if not refs:
@@ -227,6 +273,14 @@ def _adjustmentResults(context: Context, step: str, visits: list[int], prefix: s
         except (KeyError, TypeError):
             adjustment = "unknown"
         if adjustment == "failed":
+            numGoodLines = getMetadataValue(metadata, ADJUST_DETECTORMAP_SECTION, "numGoodLines")
+            if allowNoLines and numGoodLines == 0:
+                yield Result(
+                    Status.SKIP,
+                    f"{visit} {camera}: no usable lines, so the detectorMap can't be checked",
+                    name=f"{visit}.{camera}",
+                )
+                continue
             yield Result(
                 Status.WARN, f"{visit} {camera}: detectorMap adjustment failed", name=f"{visit}.{camera}"
             )
@@ -277,7 +331,10 @@ def checkDetectorMapValidation(context: Context) -> Iterator[Result]:
         yield Result(Status.SKIP, "No detectorMapQa outputs (drp_qa not set up?)")
         return
     visits = context.visits("detectorMap")
-    yield from _adjustmentResults(context, "detectorMapQa", visits, "calibQuality.detectorMapValidation")
+    # Not every lamp has lines in every arm (e.g., Ar in b)
+    yield from _adjustmentResults(
+        context, "detectorMapQa", visits, "calibQuality.detectorMapValidation", allowNoLines=True
+    )
 
 
 @register("calibQuality", "fiberProfiles")
