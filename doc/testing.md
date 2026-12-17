@@ -431,8 +431,9 @@ b, r, m and n, all fibers (all four MOD4 fiberProfiles groups), and science to
 `pfsCoadd`: six SSP_CO pairs (b, r, n; the Run 30 visits of the science
 weekly) and SSP_GA_m31 test exposures (b, m, n). Because they include SSP
 data, the weekly data must not be made public. The n arm is
-expensive to process (ramps), so it uses fewer exposures than the other arms;
-it is not used for the imagePsf or `measureFiberProfiles`. The NIR darks are
+expensive to process (ramps), so it uses fewer calibration exposures than the
+other arms;
+it is not used for `measureFiberProfiles`. The NIR darks are
 not built (that takes hours), but copied from production calibs; the
 `badRefPixels` and `h4Linearity` come from drp_pfs_data.
 

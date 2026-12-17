@@ -5,8 +5,8 @@
 # weekly/collectWeeklyData.sh (see doc/testing.md). They include SSP data,
 # so the directory must not be made public.
 #
-# The n arm is expensive to process (ramps), so it uses fewer exposures than
-# the other arms.
+# The n arm is expensive to process (ramps), so it uses fewer calibration
+# exposures than the other arms.
 name: weekly-run30
 title: weekly test
 instrument: lsst.obs.pfs.PrimeFocusSpectrograph
@@ -49,12 +49,12 @@ steps:
       m3: ["bootstrap:spectralOffset=9"]
       n1: ["bootstrap:spectralOffset=28"]
       n3: ["bootstrap:spectralOffset=-1"]
-  imagePsf:                     # sparse (one MOD4 group lit) Ne arcs; dense HgCd for b; not n
-    cameras: [b1, b3, r1, r3, m1, m3]
+  imagePsf:                     # sparse (one MOD4 group lit) Ne arcs; dense HgCd for b
     cameraVisits:
       b: [149263, 148321]
       r: [149263]
       m: [149881]
+      n: [149263]
   detectorMap:                  # quartz trace + one exposure per lamp: Ar, Xe, Kr, HgCd, Ne
     visits: [148302, 148312, 148315, 148318, 148321, 148324]
     cameraVisits:
@@ -102,7 +102,8 @@ steps:
           150780, 150781, 150784, 150785]
       r: [149481, 149482, 149485, 149486, 149633, 149634, 149658, 149659, 149682, 149683, 149689, 149690]
       m: [150780, 150781, 150784, 150785]   # SSP_GA_m31 test (b, m, n; 450 s; IIS He around/during)
-      n: [149481, 149482, 150780, 150781]
+      n: [149481, 149482, 149485, 149486, 149633, 149634, 149658, 149659, 149682, 149683, 149689, 149690,
+          150780, 150781, 150784, 150785]
     config: ["reduceExposure:doApplySkyNorms=False"]
 checks:
   maxWallTime: 14400            # seconds; exceeding it is a WARN, never a FAIL
