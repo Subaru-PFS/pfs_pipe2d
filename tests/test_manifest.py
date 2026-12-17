@@ -402,10 +402,13 @@ class TestManifest:
             ({"steps": {"bias": {"visits": 1, "config": "a:b=c"}}}, "steps.bias.config must be a list"),
             ({"steps": {"bias": {"visits": 1, "config": [1]}}}, "steps.bias.config must be a list"),
             ({"steps": {"bias": {"visits": 1, "cameraConfig": ["a"]}}}, "cameraConfig must be a mapping"),
-            ({"steps": {"bias": {"visits": 1, "cameraConfig": {"b3": ["a:b=c"]}}}}, "not in step cameras"),
+            (
+                {"steps": {"bias": {"visits": 1, "cameraConfig": {"b3": ["a:b=c"]}}}},
+                "nor an arm of the step cameras",
+            ),
             (
                 {"steps": {"bias": {"visits": 1, "cameras": ["r1"], "cameraConfig": {"b1": ["a:b=c"]}}}},
-                "not in step cameras",
+                "nor an arm of the step cameras",
             ),
             ({"steps": {"bias": {"visits": 1, "cameraConfig": {"b1": "a:b=c"}}}}, "must be a list"),
             ({"steps": {"bias": {"visits": 1, "pipeline": 3}}}, "pipeline must be a string"),
@@ -683,3 +686,151 @@ class TestCameraVisits:
     def testCli(self, cvManifest, capsys):
         assert main([cvManifest.path, "visits", "imagePsf", "--camera", "r1"]) == 0
         assert capsys.readouterr().out.strip() == "7"
+
+
+WEEKLY = """
+name: weekly
+title: weekly test
+instrument: lsst.obs.pfs.PrimeFocusSpectrograph
+instrumentName: PFS
+dataRoot: "${PFS_TEST_DATA_ROOT}/data"
+validity:
+  begin: "2026-10-15T00:00:00"
+  end: "2026-12-01T00:00:00"
+cameras: [b1, r1, m1, n1, b3, n3]
+raw:
+  sps: raw/sps
+  pfsConfig: raw/pfsConfig
+  ramps: raw/ramps
+calibs:
+  nirDark:
+    - {path: calibs/nirDark}
+    - {type: nirDark_irp4, path: calibs/nirDark, cameras: [n3]}
+  makePfsCalibs: [badRefPixels, h4Linearity]
+steps:
+  bootstrap:
+    visits: [10, 11]
+    cameraVisits:
+      m: [12, 13]
+      n3: [14]
+    cameraConfig:
+      b: ["bootstrap:spectralOffset=-10"]
+      b3: ["bootstrap:spectralOffset=-3"]
+  fiberProfiles:
+    groups:
+      - {bright: "20..22", dark: 19, cameras: [b, r, n]}
+      - {bright: "30..32", dark: 29, cameras: [m]}
+      - {bright: "40..41", dark: 39, cameras: [b, r]}
+      - {bright: "50..51", dark: 49, cameras: [n1, n3]}
+"""
+
+
+class TestWeekly:
+    """Features used by the weekly: arm keys, group cameras, dataRoot, calibs"""
+
+    @pytest.fixture
+    def weekly(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PFS_TEST_DATA_ROOT", str(tmp_path / "root"))
+        path = tmp_path / "manifest.yaml"
+        path.write_text(WEEKLY)
+        return Manifest.read(str(path))
+
+    def testTitle(self, weekly, manifest):
+        assert weekly.title == "weekly test"
+        assert manifest.title == "integration test"
+
+    def testArmVisits(self, weekly):
+        assert weekly.visits("bootstrap", "b1") == [10, 11]
+        assert weekly.visits("bootstrap", "m1") == [12, 13]
+        assert weekly.visits("bootstrap", "n1") == [10, 11]
+        assert weekly.visits("bootstrap", "n3") == [14]
+        assert weekly.visits("bootstrap") == [10, 11, 12, 13, 14]
+        names = {os.path.basename(path) for path in weekly.rawFiles("bootstrap")}
+        assert "PFSA00001214.fits" in names  # m1
+        assert "PFSA00001012.fits" in names  # r1
+        assert "PFSA00001212.fits" not in names  # r1 doesn't have the m visits
+        assert "PFSB00001433.fits" in names  # n3
+        assert "PFSB00001033.fits" not in names
+
+    def testArmConfig(self, weekly):
+        assert weekly.config("bootstrap", "b1") == ["bootstrap:spectralOffset=-10"]
+        assert weekly.config("bootstrap", "b3") == [
+            "bootstrap:spectralOffset=-10",
+            "bootstrap:spectralOffset=-3",
+        ]
+        assert weekly.config("bootstrap", "r1") == []
+
+    def testGroups(self, weekly):
+        assert weekly.visits("fiberProfiles", "m1") == [29, 30, 31, 32]
+        assert weekly.visits("fiberProfiles", "b1") == [19, 20, 21, 22, 39, 40, 41]
+        assert weekly.visits("fiberProfiles", "n1") == [19, 20, 21, 22, 49, 50, 51]
+        assert len(weekly.profileGroups()) == 4
+        assert weekly.profileGroups(camera="m1") == [{"bright": [30, 31, 32], "dark": [29]}]
+        runs = weekly.profileRuns()
+        assert [run.cameras for run in runs] == [["b1", "r1", "b3"], ["n1", "n3"], ["m1"]]
+        assert [[group["bright"][0] for group in run.groups] for run in runs] == [[20, 40], [20, 50], [30]]
+
+    def testSingleRun(self, manifest):
+        runs = manifest.profileRuns()
+        assert len(runs) == 1
+        assert runs[0].cameras == ["b1", "r1"]
+        assert runs[0].groups == manifest.profileGroups()
+
+    def testDataRoot(self, weekly, tmp_path):
+        assert weekly.dataRoot == str(tmp_path / "root" / "data")
+        assert weekly.resolve("raw.sps") == str(tmp_path / "root" / "data" / "raw" / "sps")
+
+    def testDataRootUnset(self, weekly, monkeypatch):
+        monkeypatch.delenv("PFS_TEST_DATA_ROOT")
+        with pytest.raises(ValueError, match="isn't set"):
+            weekly.dataRoot
+        problems = weekly.validate()
+        assert len(problems) == 1 and "isn't set" in problems[0]
+
+    def testCalibs(self, weekly, tmp_path):
+        assert weekly.makePfsCalibs == ["badRefPixels", "h4Linearity"]
+        directory = str(tmp_path / "root" / "data" / "calibs" / "nirDark")
+        assert weekly.calibFiles("nirDark") == [
+            ("nirDark", "n1", os.path.join(directory, "nirDark-n1.fits")),
+            ("nirDark", "n3", os.path.join(directory, "nirDark-n3.fits")),
+            ("nirDark_irp4", "n3", os.path.join(directory, "nirDark_irp4-n3.fits")),
+        ]
+
+    def testValidate(self, weekly, tmp_path):
+        problems = weekly.validate()
+        assert any("raw.ramps" in pp for pp in problems)
+        assert any("Missing nirDark_irp4 for n3" in pp for pp in problems)
+
+    def testCli(self, weekly, capsys):
+        assert main([weekly.path, "profileRuns"]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0] == "b1 r1 b3\t--bright 20^21^22 --dark 19 --bright 40^41 --dark 39"
+        assert lines[2] == "m1\t--bright 30^31^32 --dark 29"
+        assert main([weekly.path, "profiles", "--camera", "m1"]) == 0
+        assert capsys.readouterr().out.strip() == "--bright 30^31^32 --dark 29"
+        assert main([weekly.path, "calibFiles", "nirDark"]) == 0
+        assert capsys.readouterr().out.splitlines()[0].startswith("nirDark n1 /")
+        assert main([weekly.path, "get", "title"]) == 0
+        assert capsys.readouterr().out.strip() == "weekly test"
+
+    @pytest.mark.parametrize(
+        "old, new",
+        [
+            ("      m: [12, 13]", "      x: [12, 13]"),  # Not an arm
+            ("      m: [12, 13]", "      m3: [12, 13]"),  # Not a camera of the step
+            ("calibs/nirDark, cameras: [n3]}", "calibs/nirDark, cameras: [b1]}"),  # Not an n camera
+            ("{path: calibs/nirDark}", "{type: dark, path: calibs/nirDark}"),
+            ("{path: calibs/nirDark}", "{path: calibs/nirDark, cameras: [n3], type: nirDark_irp4}"),  # Dup
+            ("dark: 29, cameras: [m]}", "dark: 29, cameras: [r]}"),  # m1 has no groups
+            ('bright: "40..41", dark: 39', 'bright: "40..41"'),  # Darks for some groups only
+            ("makePfsCalibs: [badRefPixels, h4Linearity]", "makePfsCalibs: badRefPixels"),
+            ("title: weekly test", "title: ''"),
+        ],
+    )
+    def testBad(self, tmp_path, monkeypatch, old, new):
+        monkeypatch.setenv("PFS_TEST_DATA_ROOT", str(tmp_path))
+        assert old in WEEKLY
+        path = tmp_path / "manifest.yaml"
+        path.write_text(WEEKLY.replace(old, new))
+        with pytest.raises(ValueError):
+            Manifest.read(str(path))

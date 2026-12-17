@@ -18,9 +18,11 @@ import re
 import sys
 from typing import Any, Iterable, Sequence
 
+from dataclasses import dataclass
+
 import yaml
 
-__all__ = ("parseVisits", "parseCamera", "rawFilename", "Manifest", "main")
+__all__ = ("parseVisits", "parseCamera", "rawFilename", "ProfileRun", "Manifest", "main")
 
 ARM_NUMBERS = {"b": 1, "r": 2, "n": 3, "m": 4}
 """Mapping of arm name to the arm number used in raw filenames"""
@@ -32,7 +34,16 @@ RANGE_REGEX = re.compile(r"^\s*(\d+)\s*\.\.\s*(\d+)\s*(?::\s*(\d+)\s*)?$")
 """Regular expression for a visit range, e.g. ``123..129:2``"""
 
 PROFILES_KEYS = ("bright", "dark")
-"""Keys of a fiberProfiles group"""
+"""Visit keys of a fiberProfiles group"""
+
+GROUP_KEYS = PROFILES_KEYS + ("cameras",)
+"""Allowed keys of a fiberProfiles group"""
+
+NIR_DARK_TYPES = ("nirDark", "nirDark_irp4")
+"""Dataset types of NIR darks (by IRP ratio: 1 and 4)"""
+
+DEFAULT_TITLE = "integration test"
+"""Default title of the test, for banners and reports"""
 
 
 def _parseVisitElement(spec: Any) -> list[int]:
@@ -218,6 +229,102 @@ def _checkStringList(value: Any, key: str) -> list[str]:
     return list(value)
 
 
+def _expandCameraKeys(
+    keys: Iterable[str], stepCameras: Sequence[str], what: str
+) -> dict[str, str]:
+    """Map the keys of a per-camera mapping to the cameras they apply to
+
+    A key may be a camera (e.g., ``b1``) or an arm (e.g., ``b``), which applies
+    to all the step's cameras of that arm. A camera key takes precedence over
+    an arm key.
+
+    Parameters
+    ----------
+    keys : iterable of `str`
+        Keys of the mapping.
+    stepCameras : sequence of `str`
+        Cameras of the step.
+    what : `str`
+        Description of the mapping, for error messages.
+
+    Returns
+    -------
+    keyForCamera : `dict` [`str`: `str`]
+        The key that applies to each camera (only cameras with a key).
+
+    Raises
+    ------
+    ValueError
+        If a key is neither a camera nor an arm of the step's cameras.
+    """
+    keyForCamera: dict[str, str] = {}
+    keys = list(keys)
+    for key in keys:
+        if not isinstance(key, str):
+            raise ValueError(f"{what} has a non-string key {key!r}")
+        if key in stepCameras:
+            continue
+        cameras = [camera for camera in stepCameras if parseCamera(camera)[0] == key]
+        if key not in ARM_NUMBERS or not cameras:
+            raise ValueError(f"{what} has {key!r}, which is neither a camera nor an arm of the step cameras")
+        for camera in cameras:
+            keyForCamera[camera] = key
+    for key in keys:
+        if key in stepCameras:
+            keyForCamera[key] = key
+    return keyForCamera
+
+
+def _expandCameraList(values: Any, stepCameras: Sequence[str], what: str) -> list[str]:
+    """Expand a list of cameras and arms into cameras
+
+    Parameters
+    ----------
+    values : `list` of `str`
+        Cameras (e.g., ``b1``) and/or arms (e.g., ``b``).
+    stepCameras : sequence of `str`
+        Cameras of the step.
+    what : `str`
+        Description of the list, for error messages.
+
+    Returns
+    -------
+    cameras : `list` of `str`
+        Cameras, in the order of ``stepCameras``.
+
+    Raises
+    ------
+    ValueError
+        If the list is empty, or includes something that is neither a camera
+        nor an arm of the step's cameras.
+    """
+    values = _checkStringList(values, what)
+    if not values:
+        raise ValueError(f"{what} must not be empty")
+    selected = set(_expandCameraKeys(values, stepCameras, what))
+    return [camera for camera in stepCameras if camera in selected]
+
+
+@dataclass(frozen=True)
+class ProfileRun:
+    """A set of fiberProfiles groups processed together for some cameras
+
+    Groups that apply to different cameras (e.g., because the m arm uses
+    different exposures from the other arms) are defined as separate
+    fiberProfiles runs, each processed only for its cameras.
+
+    Parameters
+    ----------
+    cameras : `list` of `str`
+        Cameras to which the groups apply.
+    groups : `list` of `dict` [`str`: `list` of `int`]
+        For each group, the ``bright`` and ``dark`` visits.
+    """
+
+    cameras: list[str]
+    groups: list[dict[str, list[int]]]
+
+
 class Manifest:
     """Manifest of test data and processing steps
 
@@ -312,6 +419,13 @@ class Manifest:
         self.name: str = self._require("name", str)
         self.instrument: str = self._require("instrument", str)
         self.instrumentName: str = self._require("instrumentName", str)
+        self.title: str = self.data.get("title", DEFAULT_TITLE)
+        if not isinstance(self.title, str) or not self.title:
+            raise ValueError(f"title must be a non-empty string; got {self.title!r}")
+        dataRoot = self.data.get("dataRoot")
+        if dataRoot is not None and not isinstance(dataRoot, str):
+            raise ValueError(f"dataRoot must be a path; got {dataRoot!r}")
+        self._dataRoot: str | None = dataRoot
 
         cameras = _checkStringList(self._require("cameras", list), "cameras")
         if not cameras:
@@ -335,6 +449,8 @@ class Manifest:
         if any(parseCamera(camera)[0] == "n" for camera in cameras):
             self._require("raw.ramps", str)
 
+        self._parseCalibs()
+
         checks = self.data.get("checks", {})
         if checks is None:
             checks = {}
@@ -346,6 +462,7 @@ class Manifest:
         self.steps: dict[str, dict[str, Any]] = {}
         self._visits: dict[str, list[int]] = {}
         self._groups: dict[str, list[dict[str, list[int]]]] = {}
+        self._groupCameras: dict[str, list[list[str]]] = {}
         self._cameraVisits: dict[str, dict[str, list[int]]] = {}
         for step, contents in steps.items():
             if contents is None:
@@ -354,6 +471,105 @@ class Manifest:
                 raise ValueError(f"steps.{step} must be a mapping; got {contents!r}")
             self.steps[step] = contents
             self._parseStep(step, contents)
+
+    @property
+    def dataRoot(self) -> str:
+        """Directory against which relative data paths are resolved
+
+        This is the manifest's ``dataRoot`` (with environment variables and
+        ``~`` expanded; relative to the manifest's directory), or the
+        manifest's directory.
+
+        Raises
+        ------
+        ValueError
+            If ``dataRoot`` refers to an environment variable that isn't set.
+        """
+        if self._dataRoot is None:
+            return self.directory
+        expanded = os.path.expanduser(os.path.expandvars(self._dataRoot))
+        if "$" in expanded:
+            raise ValueError(
+                f"dataRoot {self._dataRoot!r} refers to an environment variable that isn't set: {expanded!r}"
+            )
+        return os.path.normpath(os.path.join(self.directory, expanded))
+
+    def _parseCalibs(self) -> None:
+        """Parse and validate the ``calibs`` section
+
+        The ``calibs`` section lists calibrations that aren't built by the
+        test:
+
+        - ``nirDark``: list of ``{type, path, cameras}``: NIR darks to ingest,
+          of dataset ``type`` (``nirDark`` or ``nirDark_irp4``; default
+          ``nirDark``), from files ``<path>/<type>-<camera>.fits``, for
+          ``cameras`` (default: all n cameras).
+        - ``makePfsCalibs``: list of products for ``makePfsCalibs.py`` to
+          install from ``drp_pfs_data`` (e.g., ``badRefPixels``,
+          ``h4Linearity``).
+
+        Raises
+        ------
+        ValueError
+            If the section is not valid.
+        """
+        calibs = self.data.get("calibs") or {}
+        if not isinstance(calibs, dict):
+            raise ValueError(f"calibs must be a mapping; got {calibs!r}")
+        unknown = set(calibs) - {"nirDark", "makePfsCalibs"}
+        if unknown:
+            raise ValueError(f"Unknown keys in calibs: {sorted(unknown)}")
+        nirCameras = [camera for camera in self.cameras if parseCamera(camera)[0] == "n"]
+        self.nirDarks: list[dict[str, Any]] = []
+        entries = calibs.get("nirDark", [])
+        if not isinstance(entries, list):
+            raise ValueError(f"calibs.nirDark must be a list; got {entries!r}")
+        seen: set[tuple[str, str]] = set()
+        for ii, entry in enumerate(entries):
+            what = f"calibs.nirDark[{ii}]"
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                raise ValueError(f"{what} must be a mapping with a 'path'; got {entry!r}")
+            unknown = set(entry) - {"type", "path", "cameras"}
+            if unknown:
+                raise ValueError(f"{what} has unknown keys: {sorted(unknown)}")
+            datasetType = entry.get("type", "nirDark")
+            if datasetType not in NIR_DARK_TYPES:
+                raise ValueError(f"{what}.type must be one of {NIR_DARK_TYPES}; got {datasetType!r}")
+            if not nirCameras:
+                raise ValueError(f"{what}: there are no n cameras")
+            cameras = _expandCameraList(entry.get("cameras", nirCameras), nirCameras, f"{what}.cameras")
+            for camera in cameras:
+                if (datasetType, camera) in seen:
+                    raise ValueError(f"{what}: duplicate {datasetType} for {camera}")
+                seen.add((datasetType, camera))
+            self.nirDarks.append(dict(type=datasetType, path=entry["path"], cameras=cameras))
+        products = calibs.get("makePfsCalibs", [])
+        self.makePfsCalibs: list[str] = _checkStringList(products, "calibs.makePfsCalibs")
+
+    def calibFiles(self, datasetType: str) -> list[tuple[str, str, str]]:
+        """Return the files of calibrations to ingest
+
+        Parameters
+        ----------
+        datasetType : `str`
+            Kind of calibration (``nirDark``, which includes all the NIR dark
+            dataset types).
+
+        Returns
+        -------
+        files : `list` of `tuple` [`str`, `str`, `str`]
+            Dataset type, camera and absolute path of each file.
+        """
+        if datasetType != "nirDark":
+            raise ValueError(f"Unknown calibration kind: {datasetType!r} (known: nirDark)")
+        files = []
+        for entry in self.nirDarks:
+            directory = self._resolvePath(entry["path"])
+            for camera in entry["cameras"]:
+                files.append(
+                    (entry["type"], camera, os.path.join(directory, f"{entry['type']}-{camera}.fits"))
+                )
+        return files
 
     def _parseStep(self, step: str, contents: dict[str, Any]) -> None:
         """Parse and validate the structure of a step
@@ -392,13 +608,15 @@ class Manifest:
             mapping = contents["cameraVisits"]
             if not isinstance(mapping, dict) or not mapping:
                 raise ValueError(f"{prefix}.cameraVisits must be a non-empty mapping; got {mapping!r}")
-            for camera, spec in mapping.items():
-                if camera not in stepCameras:
-                    raise ValueError(f"{prefix}.cameraVisits has camera {camera!r} not in step cameras")
+            keyForCamera = _expandCameraKeys(mapping, stepCameras, f"{prefix}.cameraVisits")
+            parsedSpecs: dict[str, list[int]] = {}
+            for key, spec in mapping.items():
                 try:
-                    cameraVisits[camera] = parseVisits(spec)
+                    parsedSpecs[key] = parseVisits(spec)
                 except ValueError as exc:
-                    raise ValueError(f"{prefix}.cameraVisits.{camera}: {exc}") from exc
+                    raise ValueError(f"{prefix}.cameraVisits.{key}: {exc}") from exc
+            for camera, key in keyForCamera.items():
+                cameraVisits[camera] = parsedSpecs[key]
             if "groups" in contents:
                 raise ValueError(f"{prefix}: cameraVisits can't be used with groups")
             missing = [camera for camera in stepCameras if camera not in cameraVisits]
@@ -406,6 +624,7 @@ class Manifest:
                 raise ValueError(f"{prefix}: cameras {missing} have no cameraVisits and there are no visits")
 
         groups: list[dict[str, list[int]]] = []
+        groupCameras: list[list[str]] = []
         if "groups" in contents:
             groupList = contents["groups"]
             if not isinstance(groupList, list) or not groupList:
@@ -413,7 +632,7 @@ class Manifest:
             for ii, group in enumerate(groupList):
                 if not isinstance(group, dict) or "bright" not in group:
                     raise ValueError(f"{prefix}.groups[{ii}] must be a mapping with a 'bright' key")
-                unknown = set(group) - set(PROFILES_KEYS)
+                unknown = set(group) - set(GROUP_KEYS)
                 if unknown:
                     raise ValueError(f"{prefix}.groups[{ii}] has unknown keys: {sorted(unknown)}")
                 parsed = {}
@@ -422,13 +641,25 @@ class Manifest:
                         parsed[key] = parseVisits(group[key]) if key in group else []
                     except ValueError as exc:
                         raise ValueError(f"{prefix}.groups[{ii}].{key}: {exc}") from exc
-                    visits.update(parsed[key])
                 groups.append(parsed)
+                if "cameras" in group:
+                    groupCameras.append(
+                        _expandCameraList(group["cameras"], stepCameras, f"{prefix}.groups[{ii}].cameras")
+                    )
+                else:
+                    groupCameras.append(list(stepCameras))
+            for camera in stepCameras:
+                if not any(camera in cameras for cameras in groupCameras):
+                    raise ValueError(f"{prefix}.groups: no group applies to camera {camera}")
             # defineFiberProfilesInputs.py pairs --bright and --dark arguments by order, so either
-            # every group has darks or none does.
-            numDark = sum(1 for group in groups if group["dark"])
-            if 0 < numDark < len(groups):
-                raise ValueError(f"{prefix}.groups: either all groups or none must have 'dark' visits")
+            # every group of a run has darks or none does.
+            for run in self._makeProfileRuns(groups, groupCameras, stepCameras):
+                numDark = sum(1 for group in run.groups if group["dark"])
+                if 0 < numDark < len(run.groups):
+                    raise ValueError(
+                        f"{prefix}.groups: either all groups or none must have 'dark' visits "
+                        f"(for cameras {run.cameras})"
+                    )
 
         if "config" in contents:
             _checkStringList(contents["config"], f"{prefix}.config")
@@ -436,22 +667,62 @@ class Manifest:
             cameraConfig = contents["cameraConfig"]
             if not isinstance(cameraConfig, dict):
                 raise ValueError(f"{prefix}.cameraConfig must be a mapping; got {cameraConfig!r}")
-            for camera, config in cameraConfig.items():
-                if camera not in stepCameras:
-                    raise ValueError(f"{prefix}.cameraConfig has camera {camera!r} not in step cameras")
-                _checkStringList(config, f"{prefix}.cameraConfig.{camera}")
+            _expandCameraKeys(cameraConfig, stepCameras, f"{prefix}.cameraConfig")
+            for key, config in cameraConfig.items():
+                _checkStringList(config, f"{prefix}.cameraConfig.{key}")
         if "pipeline" in contents and not isinstance(contents["pipeline"], str):
             raise ValueError(f"{prefix}.pipeline must be a string; got {contents['pipeline']!r}")
 
-        # Visits for each camera: those of cameraVisits, or else those of visits and groups
-        baseVisits = sorted(visits)
-        self._cameraVisits[step] = {
-            camera: cameraVisits.get(camera, baseVisits) for camera in stepCameras
-        }
-        for cameraList in cameraVisits.values():
-            visits.update(cameraList)
-        self._visits[step] = sorted(visits)
+        # Visits for each camera: those of cameraVisits, or else those of visits and the
+        # groups that apply to the camera
+        self._cameraVisits[step] = {}
+        for camera in stepCameras:
+            if camera in cameraVisits:
+                self._cameraVisits[step][camera] = cameraVisits[camera]
+                continue
+            cameraSet = set(visits)
+            for group, cameras in zip(groups, groupCameras):
+                if camera in cameras:
+                    cameraSet.update(group["bright"])
+                    cameraSet.update(group["dark"])
+            self._cameraVisits[step][camera] = sorted(cameraSet)
+        allVisits = set()
+        for cameraList in self._cameraVisits[step].values():
+            allVisits.update(cameraList)
+        self._visits[step] = sorted(allVisits)
         self._groups[step] = groups
+        self._groupCameras[step] = groupCameras
+
+    @staticmethod
+    def _makeProfileRuns(
+        groups: list[dict[str, list[int]]], groupCameras: list[list[str]], stepCameras: Sequence[str]
+    ) -> list[ProfileRun]:
+        """Partition the cameras by the groups that apply to them
+
+        Parameters
+        ----------
+        groups : `list` of `dict` [`str`: `list` of `int`]
+            The ``bright`` and ``dark`` visits of each group.
+        groupCameras : `list` of `list` of `str`
+            The cameras to which each group applies.
+        stepCameras : sequence of `str`
+            Cameras of the step.
+
+        Returns
+        -------
+        runs : `list` of `ProfileRun`
+            Cameras sharing the same groups, with those groups; in order of
+            the first group.
+        """
+        byGroups: dict[tuple[int, ...], list[str]] = {}
+        for camera in stepCameras:
+            indices = tuple(ii for ii, cameras in enumerate(groupCameras) if camera in cameras)
+            byGroups.setdefault(indices, []).append(camera)
+        return [
+            ProfileRun(cameras=cameras, groups=[groups[ii] for ii in indices])
+            for indices, cameras in sorted(byGroups.items())
+            if indices
+        ]
 
     def _checkStep(self, step: str) -> dict[str, Any]:
         """Return the contents of a step, checking that it exists
@@ -513,13 +784,18 @@ class Manifest:
             return list(self._cameraVisits[step][camera])
         return list(self._visits[step])
 
-    def profileGroups(self, step: str = "fiberProfiles") -> list[dict[str, list[int]]]:
+    def profileGroups(
+        self, step: str = "fiberProfiles", camera: str | None = None
+    ) -> list[dict[str, list[int]]]:
         """Return the fiberProfiles groups
 
         Parameters
         ----------
         step : `str`, optional
             Name of step.
+        camera : `str`, optional
+            Return only the groups that apply to this camera (default: all
+            groups).
 
         Returns
         -------
@@ -534,7 +810,41 @@ class Manifest:
         self._checkStep(step)
         if not self._groups[step]:
             raise KeyError(f"Step {step!r} has no groups")
-        return [{key: list(value) for key, value in group.items()} for group in self._groups[step]]
+        if camera is not None:
+            self._selectCameras(step, camera)
+        return [
+            {key: list(value) for key, value in group.items()}
+            for group, cameras in zip(self._groups[step], self._groupCameras[step])
+            if camera is None or camera in cameras
+        ]
+
+    def profileRuns(self, step: str = "fiberProfiles") -> list[ProfileRun]:
+        """Return the fiberProfiles runs
+
+        The cameras are partitioned by the groups that apply to them; each
+        partition is a separate fiberProfiles run (``profiles_run``), since
+        a run's groups are processed for all its cameras. If all groups
+        apply to all cameras, there is a single run.
+
+        Parameters
+        ----------
+        step : `str`, optional
+            Name of step.
+
+        Returns
+        -------
+        runs : `list` of `ProfileRun`
+            Cameras and groups of each run.
+
+        Raises
+        ------
+        KeyError
+            If the step doesn't exist or doesn't have groups.
+        """
+        self._checkStep(step)
+        if not self._groups[step]:
+            raise KeyError(f"Step {step!r} has no groups")
+        return self._makeProfileRuns(self._groups[step], self._groupCameras[step], self.stepCameras(step))
 
     def cameraWhere(self, cameras: Iterable[str] | None = None) -> str:
         """Return a butler WHERE clause selecting cameras
@@ -655,7 +965,11 @@ class Manifest:
         config = list(contents.get("config", []))
         if camera is not None:
             self._selectCameras(step, camera)
-            config += contents.get("cameraConfig", {}).get(camera, [])
+            cameraConfig = contents.get("cameraConfig", {})
+            parsed = parseCamera(camera)
+            # Arm entries first, so that camera entries take precedence
+            config += cameraConfig.get(parsed[0], [])
+            config += cameraConfig.get(camera, [])
         return config
 
     def get(self, key: str) -> Any:
@@ -694,7 +1008,7 @@ class Manifest:
         ----------
         key : `str`
             Dotted key of a path, e.g., ``raw.sps``. Relative paths are
-            relative to the manifest's directory.
+            relative to the `dataRoot` (by default, the manifest's directory).
 
         Returns
         -------
@@ -711,7 +1025,22 @@ class Manifest:
         value = self.get(key)
         if not isinstance(value, str):
             raise ValueError(f"Value of {key!r} is not a path: {value!r}")
-        return os.path.normpath(os.path.join(self.directory, os.path.expanduser(value)))
+        return self._resolvePath(value)
+
+    def _resolvePath(self, path: str) -> str:
+        """Return the absolute path of a data path from the manifest
+
+        Parameters
+        ----------
+        path : `str`
+            Path, relative to the `dataRoot` unless absolute.
+
+        Returns
+        -------
+        path : `str`
+            Absolute path.
+        """
+        return os.path.normpath(os.path.join(self.dataRoot, os.path.expanduser(path)))
 
     def rawFile(self, visit: int, camera: str) -> str:
         """Return the absolute path of a raw file
@@ -812,14 +1141,25 @@ class Manifest:
         Returns
         -------
         problems : `list` of `str`
-            Description of each problem (missing raw or pfsConfig files, and
-            visits with multiple pfsConfig files). Empty if all is well.
+            Description of each problem (missing raw, pfsConfig or calib
+            files, and visits with multiple pfsConfig files). Empty if all is
+            well.
         """
         problems = []
-        for key in ("raw.sps", "raw.pfsConfig"):
+        try:
+            self.dataRoot
+        except ValueError as exc:
+            return [str(exc)]
+        keys = ["raw.sps", "raw.pfsConfig"]
+        if any(parseCamera(camera)[0] == "n" for camera in self.cameras):
+            keys.append("raw.ramps")
+        for key in keys:
             path = self.resolve(key)
             if not os.path.isdir(path):
                 problems.append(f"Missing directory for {key}: {path}")
+        for datasetType, camera, path in self.calibFiles("nirDark"):
+            if not os.path.exists(path):
+                problems.append(f"Missing {datasetType} for {camera}: {path}")
         for path in self.rawFiles():
             if not os.path.exists(path):
                 problems.append(f"Missing raw file: {path}")
@@ -919,6 +1259,17 @@ def makeParser() -> argparse.ArgumentParser:
 
     cmd = sub.add_parser("profiles", help="defineFiberProfilesInputs.py arguments (one line per group)")
     cmd.add_argument("--step", default="fiberProfiles", help="Step")
+    cmd.add_argument("--camera", help="Only the groups that apply to this camera")
+
+    cmd = sub.add_parser(
+        "profileRuns",
+        help="fiberProfiles runs: one line per run, of cameras (space-separated), a tab, "
+        "and defineFiberProfilesInputs.py arguments",
+    )
+    cmd.add_argument("--step", default="fiberProfiles", help="Step")
+
+    cmd = sub.add_parser("calibFiles", help="Calibration files to ingest: 'TYPE CAMERA PATH' lines")
+    cmd.add_argument("kind", choices=("nirDark",), help="Kind of calibration")
 
     cmd = sub.add_parser("get", help="Value of a dotted key (lists space-joined)")
     cmd.add_argument("key", help="Dotted key, e.g., validity.begin")
@@ -971,7 +1322,14 @@ def run(manifest: Manifest, args: argparse.Namespace) -> tuple[list[str], int]:
     if command == "config":
         return manifest.config(args.step, args.camera), 0
     if command == "profiles":
-        return [formatProfileGroup(group) for group in manifest.profileGroups(args.step)], 0
+        return [formatProfileGroup(group) for group in manifest.profileGroups(args.step, args.camera)], 0
+    if command == "profileRuns":
+        return [
+            " ".join(run.cameras) + "\t" + " ".join(formatProfileGroup(group) for group in run.groups)
+            for run in manifest.profileRuns(args.step)
+        ], 0
+    if command == "calibFiles":
+        return [" ".join(entry) for entry in manifest.calibFiles(args.kind)], 0
     if command == "get":
         return [_formatValue(manifest.get(args.key))], 0
     if command == "path":
