@@ -995,7 +995,7 @@ step_observing() {
 }
 
 step_science() {
-    local visits cameraWhere config=() args pipeline
+    local visits cameraWhere config=() args pipeline combination
     visits=$(manifest visits science)
     cameraWhere=$(manifest cameraWhere --step science)
     args=$(configArgs science)
@@ -1003,21 +1003,24 @@ step_science() {
     pipeline=$(pipelineFor science "$DRP_STELLA_DIR/pipelines/science.yaml")
     cleanCollections "$RERUN/science"
 
-    # This can't be redone with the same name, so reuse an existing definition
+    # A combination can't be redefined with the same name, so name it after
+    # its visits: an existing one with the name has the same visits, so we
+    # reuse it, and a change of visits gets a new one.
+    combination="object-$(echo "$visits" | hashOf | cut -c1-8)"
     if ! $FRESH_REPO && hasDatasets objectGroupMap "$INST/objectGroups" \
-        "instrument = '$INST' AND combination = 'object'"
+        "instrument = '$INST' AND combination = '$combination'"
     then
-        echo "Reusing existing combination 'object'"
-        echo "(if the manifest's science visits changed, rerun from the 'repo' step)"
+        echo "Reusing existing combination '$combination'"
     else
         # shellcheck disable=SC2086
         # Options before the positionals: older argparse rejects the (nargs='*')
         # visits if they follow an option.
-        run defineCombination.py --collections "$INST/raw/pfsConfig" "$DATASTORE" "$INST" object $visits
+        run defineCombination.py --collections "$INST/raw/pfsConfig" "$DATASTORE" "$INST" "$combination" \
+            $visits
     fi
 
     run "${PIPETASK[@]}" -i "$RAW,$CALIB,$INST/objectGroups" -o "$RERUN/science" -p "$pipeline" \
-        -d "instrument = '$INST' AND combination = 'object' AND $cameraWhere" "${config[@]}"
+        -d "instrument = '$INST' AND combination = '$combination' AND $cameraWhere" "${config[@]}"
 }
 
 # drp_qa

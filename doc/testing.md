@@ -229,8 +229,11 @@ Before a step runs, its own output collections (`$RERUN/<step>` and the runs
 under it) are removed. Their certified calibs go with them, so re-certifying
 doesn't conflict. If certification still conflicts (e.g., something was
 certified by hand), the step fails and prints the `butlerDecertify.py` command
-to run. `defineFiberProfilesInputs.py` and `defineCombination.py` can't be
-redone, so they are skipped if their outputs already exist.
+to run. `defineFiberProfilesInputs.py` can't be redone, so it's skipped if
+its outputs already exist. Nor can `defineCombination.py` with the same name,
+so the science combination is named after a hash of its visits
+(`object-<hash>`): an existing combination with that name has the same visits,
+and is reused.
 
 You can also rerun the checks alone, without touching the repo:
 
