@@ -50,6 +50,7 @@ steps:
       m3: ["bootstrap:spectralOffset=9"]
       n1: ["bootstrap:spectralOffset=28"]
       n3: ["bootstrap:spectralOffset=-1"]
+      n: ["bootstrap:findLines.threshold=10"]  # IIS Ne lines in n have S/N <~ 20 (two-read CDS); default is 50
   imagePsf:                     # sparse ("shaka") Ne arcs, plus dense arcs where Ne has few lines
     cameraVisits:               # (as for the Run 30 fit; drp_doc detectorMaps/fitImagePsf.rst)
       b: [149263, 148322]           # + HgCd for the blue end
