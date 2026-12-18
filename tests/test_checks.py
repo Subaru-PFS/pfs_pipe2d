@@ -392,9 +392,15 @@ class FakePsf:
         return SimpleNamespace(getDeterminantRadius=lambda: self.size)
 
 
-def traceCorrectionMetadata(median=0.02, rms=0.03):
+def traceCorrectionMetadata(median=0.02, rms=0.03, numInvalid=60, numGrid=600):
     return {
-        "measureCentroids:centroidTraces": dict(psfCorrectionMedian=median, psfCorrectionRms=rms),
+        "measureCentroids:centroidTraces": dict(
+            psfCorrected=True,
+            psfCorrectionMedian=median,
+            psfCorrectionRms=rms,
+            psfCorrectionNumInvalid=numInvalid,
+            psfCorrectionNumGrid=numGrid,
+        ),
         "quantum": quantum(),
     }
 
@@ -1147,6 +1153,17 @@ def testImagePsf(manifest, world):
     assert statusOf(results, "calibQuality.imagePsf.r1.size") == Status.WARN
     assert statusOf(results, "calibQuality.imagePsf.b1.traceCorrection") == Status.FAIL
     assert statusOf(results, "calibQuality.imagePsf.r1.traceCorrection") == Status.PASS
+
+
+def testImagePsfTraceCorrectionInvalid(manifest, world):
+    """A trace correction mostly interpolated over an unreliable PSF model is flagged"""
+    world.replace(traceCorrectionMetadata(numInvalid=300), "measureCentroids_metadata", arm="b")
+    world.replace(traceCorrectionMetadata(numInvalid=540), "measureCentroids_metadata", arm="r")
+    context = makeContext(manifest, world.butler)
+    results = runChecks(context, pattern="calibQuality.imagePsf")
+    assert statusOf(results, "calibQuality.imagePsf.b1.traceCorrection") == Status.WARN
+    assert statusOf(results, "calibQuality.imagePsf.r1.traceCorrection") == Status.FAIL
+    assert context.metrics["calibQuality.imagePsf.r1.traceCorrectionInvalid"] == pytest.approx(0.9)
 
 
 def testImagePsfCompleteness(manifest, world):
@@ -2050,9 +2067,11 @@ calibQuality.fiberProfiles.b1.scienceFraction
 calibQuality.fiberProfiles.r1.numProfiles
 calibQuality.fiberProfiles.r1.scienceFraction
 calibQuality.imagePsf.b1.size
+calibQuality.imagePsf.b1.traceCorrectionInvalid
 calibQuality.imagePsf.b1.traceCorrectionMedian
 calibQuality.imagePsf.b1.traceCorrectionRms
 calibQuality.imagePsf.r1.size
+calibQuality.imagePsf.r1.traceCorrectionInvalid
 calibQuality.imagePsf.r1.traceCorrectionMedian
 calibQuality.imagePsf.r1.traceCorrectionRms
 completeness.bias.bias.count

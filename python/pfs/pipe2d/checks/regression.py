@@ -58,6 +58,8 @@ DEFAULT_TOLERANCES = (
     # imagePsf trace correction (pix): absolute, as it is near zero
     (r"\.traceCorrectionMedian$", {"abs": 0.02, "direction": "both"}),
     (r"\.traceCorrectionRms$", {"abs": 0.02, "direction": "lower"}),
+    # Fraction of the trace correction grid interpolated over an unreliable PSF model
+    (r"\.traceCorrectionInvalid$", {"abs": 0.1, "direction": "lower"}),
     # imagePsf size (pix)
     (r"^calibQuality\.imagePsf\..*\.size$", {"rel": 0.05, "direction": "both"}),
     # drp_qa slit offset outliers of the detectorMap (number per camera; pix)

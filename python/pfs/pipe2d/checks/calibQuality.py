@@ -46,6 +46,7 @@ THRESHOLDS = {
     "imagePsfSizeHigh": Threshold(warn=1.4, fail=2.0, unit="pix"),
     "imagePsfSizeLow": Threshold(warn=1.1, fail=0.8, higherIsWorse=False, unit="pix"),
     "tracePsfCorrectionRms": Threshold(warn=0.1, fail=0.3, unit="pix"),
+    "tracePsfCorrectionInvalid": Threshold(warn=0.3, fail=0.8),
 }
 """Thresholds for calibration quality. INITIAL VALUES, to be tuned."""
 
@@ -57,7 +58,9 @@ ADJUST_DETECTORMAP_SECTION = "reduceExposure:adjustDetectorMap"
 
 TRACE_CORRECTION_SECTION = "measureCentroids:centroidTraces"
 """Section of ``measureCentroids_metadata`` with the correction of the trace
-centroids using the imagePsf (``psfCorrectionMedian``, ``psfCorrectionRms``)"""
+centroids using the imagePsf (``psfCorrectionMedian``, ``psfCorrectionRms``,
+and the number of grid points replaced where the PSF model is unreliable,
+``psfCorrectionNumInvalid`` of ``psfCorrectionNumGrid``)"""
 
 DETECTORMAP_USED = 0x20
 """``ReferenceLineStatus.DETECTORMAP_USED``; used if drp_stella can't be
@@ -480,12 +483,17 @@ def checkImagePsf(context: Context) -> Iterator[Result]:
         )
         medians = []
         rms = []
+        invalid = []  # Fraction of the grid replaced where the PSF model is unreliable
         for ref in metaRefs:
             metadata = context.get(ref)
             median = getMetadataValue(metadata, TRACE_CORRECTION_SECTION, "psfCorrectionMedian")
             if isFinite(median):
                 medians.append(median)
                 rms.append(getMetadataValue(metadata, TRACE_CORRECTION_SECTION, "psfCorrectionRms"))
+                numInvalid = getMetadataValue(metadata, TRACE_CORRECTION_SECTION, "psfCorrectionNumInvalid")
+                numGrid = getMetadataValue(metadata, TRACE_CORRECTION_SECTION, "psfCorrectionNumGrid")
+                if isFinite(numInvalid) and isFinite(numGrid) and numGrid > 0:
+                    invalid.append(numInvalid / numGrid)
         if not medians:
             yield Result(
                 Status.FAIL,
@@ -499,12 +507,20 @@ def checkImagePsf(context: Context) -> Iterator[Result]:
         context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionMedian", median)
         context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionRms", worstRms)
         threshold = context.threshold("tracePsfCorrectionRms", THRESHOLDS["tracePsfCorrectionRms"], arm=arm)
-        yield Result(
-            threshold.status(worstRms),
-            threshold.describe(
-                worstRms,
-                f"detectorMap {camera}: traces corrected using the imagePsf in {len(medians)} "
-                f"exposure(s), median correction {median:.3g} pix; correction RMS",
-            ),
-            name=name,
+        statuses = [threshold.status(worstRms)]
+        message = threshold.describe(
+            worstRms,
+            f"detectorMap {camera}: traces corrected using the imagePsf in {len(medians)} "
+            f"exposure(s), median correction {median:.3g} pix; correction RMS",
         )
+        if invalid:
+            worstInvalid = float(max(invalid))
+            context.addMetric(f"calibQuality.imagePsf.{camera}.traceCorrectionInvalid", worstInvalid)
+            invalidThreshold = context.threshold(
+                "tracePsfCorrectionInvalid", THRESHOLDS["tracePsfCorrectionInvalid"], arm=arm
+            )
+            statuses.append(invalidThreshold.status(worstInvalid))
+            message += "; " + invalidThreshold.describe(
+                worstInvalid, "fraction of the grid interpolated where the PSF model is unreliable"
+            )
+        yield Result(worstStatus(statuses), message, name=name)
