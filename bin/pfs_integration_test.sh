@@ -866,7 +866,7 @@ step_detectorMap() {
     # centroids) are certified in $CALIB
     run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMap" -p "$pipeline" -d "$where" \
         -c measureCentroids:connections.calibDetectorMap=detectorMap_bootstrap \
-        -c gatherSlitOffsets:connections.slitOffsets=detectorMap_bootstrap.slitOffsets \
+        -c gatherSlitOffsets:connections.detectorMap=detectorMap_bootstrap \
         "${config[@]}"
     # Ingests into run $RERUN/detectorMap/certify, and certifies as detectorMap_calib
     run certifyDetectorMaps.py "$DATASTORE" "$RERUN/detectorMap" "$CALIB" --instrument "$INST" \
