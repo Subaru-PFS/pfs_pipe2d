@@ -11,11 +11,16 @@
 # Everything about the data (visits, cameras, config overrides, certification
 # validity window, raw paths) comes from the manifest, via pfsManifest.py.
 #
-# The work is divided into steps, which can be run individually (-s) so that a
-# failed run can be resumed. Each step records its wall time in
-# $PREFIX/timings.tsv and writes its log to $PREFIX/logs/<step>.log. Steps
-# off the critical path run in the background (see BACKGROUND_GROUPS), unless
-# -S.
+# The work is divided into steps, which can be run individually (-s). Each
+# step records its wall time in $PREFIX/timings.tsv and writes its log to
+# $PREFIX/logs/<step>.log. Steps off the critical path run in the background
+# (see BACKGROUND_GROUPS), unless -S.
+#
+# Resuming (-R): each step that succeeds records its state in
+# $PREFIX/state/<step> (see etc/stepState.sh), and -R runs only the steps that
+# aren't current: those that haven't succeeded, those whose manifest sections
+# or options have changed, and those downstream of a step that is rerun.
+# After a failure, the summary prints the command to resume with.
 #
 # Rerunning a step: before a step runs, its output collections ($RERUN/<step>
 # and their RUN children) are removed from this test's own datastore. Removing
@@ -26,11 +31,21 @@
 # don't need to decertify explicitly (which would risk truncating the validity
 # of other calibs, e.g., curated ones). If certification nevertheless finds a
 # conflict (e.g., something certified by hand from a collection outside
-# $RERUN/), we fail with instructions to decertify. Note that rerunning a step
-# does not rerun the steps that depend on it: that's up to the user.
+# $RERUN/), we fail with instructions to decertify. Rerunning a step with -s
+# does not rerun the steps that depend on it, but it makes them stale, so a
+# subsequent -R reruns them.
 #
 
 set -eo pipefail  # Not -u: the eups setup functions reference unset variables
+
+HERE=$(unset CDPATH && cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../etc/stepState.sh
+source "$HERE/../etc/stepState.sh"
+
+# The command to resume with, after a failure (a wrapper, e.g.,
+# weekly/process_weekly.sh, gives its own, since that's what the user ran)
+RESUME_COMMAND=${PFS_PIPE2D_RESUME_COMMAND:-$(resumeCommandLine "$0" "$@")}
+unset PFS_PIPE2D_RESUME_COMMAND
 
 if [[ "$(uname -s)" == Darwin ]]; then
     # System binaries (including /usr/bin/env and /bin/bash) strip DYLD_* on macOS
@@ -71,7 +86,7 @@ usage() {
 Exercise the PFS 2D pipeline code on real data
 
 Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-J CORES] [-K NUM]
-          [-G] [-m MANIFEST] [-f FRACTION] [-s STEPS] [-S] [-F] [-T] [-P]
+          [-G] [-m MANIFEST] [-f FRACTION] [-s STEPS] [-R] [-S] [-F] [-T] [-P]
           [-W SECONDS] PREFIX
 
     -b BRANCH   : branch of drp_stella_data to use (default: master)
@@ -96,6 +111,10 @@ Usage: $0 [-b BRANCH] [-r RERUN] [-d DIRNAME] [-j CORES] [-J CORES] [-K NUM]
                   ${ALL_STEPS// /,}
                   (a failure of ${NONFATAL_STEPS// /, } doesn't stop the run,
                   but makes the exit status nonzero)
+    -R          : resume: run only the steps (of those selected) that aren't
+                  current: those that haven't succeeded, whose manifest
+                  sections or options have changed, or that depend on a step
+                  that runs (the checks always run); code changes don't count
     -S          : run every step in the foreground, one at a time, rather
                   than running ${BACKGROUND_GROUPS// /, } in the background
                   (less memory, but slower; logs on the terminal)
@@ -132,12 +151,13 @@ MAX_WALL=  # Wall time (sec) above which the checks warn (default from the manif
 USE_GIT=true  # Clone/update drp_stella_data from git?
 MANIFEST=  # Manifest file
 STEPS=  # Steps to run (comma-separated)
+RESUME=false  # Run only the steps that aren't current?
 DO_CHECKS=true  # Run the checks?
 FIBER_FRACTION=  # Fraction of SCIENCE fibers to keep (default from the manifest)
 PROFILE=false  # Profile the Python processes?
 SERIAL=false  # Run every step in the foreground?
 FORKSERVER=true  # Use a forkserver for pipetask's processes?
-while getopts ":b:c:d:Ff:Ghj:J:K:m:Pr:Ss:TW:" opt; do
+while getopts ":b:c:d:Ff:Ghj:J:K:m:PRr:Ss:TW:" opt; do
     case "${opt}" in
         b)
             BRANCH=${OPTARG}
@@ -175,6 +195,9 @@ while getopts ":b:c:d:Ff:Ghj:J:K:m:Pr:Ss:TW:" opt; do
             ;;
         r)
             RERUN=${OPTARG}
+            ;;
+        R)
+            RESUME=true
             ;;
         s)
             STEPS=${OPTARG}
@@ -352,6 +375,22 @@ RAW="$INST/raw/sps,$INST/raw/pfsConfig"
 CALIB="$INST/calib"
 PROFILES_RUN=${RERUN//[^A-Za-z0-9_]/_}  # fiberProfiles run name: a dimension value
 
+# The state of the steps (see etc/stepState.sh)
+STATE_DIR="$PREFIX/state"
+KEPT_STEPS=()
+# A run that starts with the repo step (not merely as a candidate for
+# resuming) starts afresh: no need to adopt the steps of an old work directory
+fresh=false
+! $RESUME && isSelected repo && fresh=true
+initState "$fresh"
+if $RESUME; then
+    # shellcheck disable=SC2086
+    planResume $SELECTED
+    SELECTED=$RUN_STEPS
+    reportChangedCode "${KEPT_STEPS[@]}"
+    [[ "$SELECTED" != " " ]] || echo "Every step is current: nothing to do"
+fi
+
 # A fresh repo means we needn't check for products from a previous run
 if isSelected repo; then
     FRESH_REPO=true
@@ -395,6 +434,7 @@ PFS $TITLE
     forkserver: $FORKSERVER
     steps:     $SELECTED
 EOF
+[[ ${#KEPT_STEPS[@]} -eq 0 ]] || echo "    kept:       ${KEPT_STEPS[*]} (current; see $STATE_DIR)"
 
 
 #
@@ -1164,19 +1204,22 @@ groupOf() {
 # The rest of the group is skipped after a fatal failure.
 # Usage: runGroup GROUP PROGRESS_FILE
 runGroup() {
-    local name start status stepStatus
+    local name start status stepStatus inputs
     usePipetaskCores "$BG_CORES"  # We're in a background job, so this doesn't affect the foreground
     for name in ${1//,/ }; do
         isSelected "$name" || continue
         acquireSlot
         start=$(date +%s)
         printf 'START\t%s\t%d\n' "$name" "$start" >> "$2"
+        clearStamp "$name"
+        inputs=$(stepInputs "$name") || inputs=
         set +e
         runStep "$name" > "$LOGDIR/$name.log" 2>&1
         status=$?
         set -e
         releaseSlot
         stepStatus=$(statusName "$status")
+        [[ "$stepStatus" == FAIL ]] || writeStamp "$name" "$inputs"
         printf 'END\t%s\t%d\t%d\t%s\n' "$name" "$start" "$(date +%s)" "$stepStatus" >> "$2"
         if [[ "$stepStatus" == FAIL && " $NONFATAL_STEPS " != *" $name "* ]]; then
             return 1
@@ -1346,7 +1389,7 @@ killBackground() {
 }
 
 summary() {
-    local status=$? ii total=0 fatal=() from= name names
+    local status=$? ii total=0 fatal=() name
     if [[ -n "$CURRENT_STEP" ]]; then
         # Interrupted
         recordStep "$CURRENT_STEP" "$CURRENT_START" "$(date +%s)" FAIL
@@ -1358,6 +1401,9 @@ summary() {
     echo
     echo "==================== PFS $TITLE summary ===================="
     printf '%-21s %8s  %s\n' STEP SECONDS STATUS
+    for name in "${KEPT_STEPS[@]}"; do
+        printf '%-21s %8s  %s\n' "$name" - KEPT
+    done
     for ((ii = 0; ii < ${#STEP_NAMES[@]}; ii++)); do
         name=${STEP_NAMES[$ii]}
         printf '%-21s %8d  %s\n' "$name" "${STEP_SECONDS[$ii]}" "${STEP_STATUSES[$ii]}"
@@ -1365,13 +1411,6 @@ summary() {
         if [[ "${STEP_STATUSES[$ii]}" == FAIL && " ${NONFATAL_FAILED[*]} ${KILLED[*]} " != *" $name "* ]]
         then
             fatal+=("$name")  # Stopped the run (a background one may have failed meanwhile)
-        fi
-    done
-    # Resume from the earliest step that failed or was killed
-    for name in $ALL_STEPS; do
-        if [[ " ${fatal[*]} ${KILLED[*]} " == *" $name "* ]]; then
-            from=$name
-            break
         fi
     done
     printf '%-21s %8d  (summed over steps, some of which overlap)\n' TOTAL "$total"
@@ -1393,43 +1432,21 @@ summary() {
     for name in "${fatal[@]}"; do
         echo "FAILED in step '$name'; see $LOGDIR/$name.log"
     done
-    if [[ -n "$from" ]]; then
-        echo "Once fixed, resume with:" \
-            "-s $(resumeSteps "$from" "${fatal[@]}" "${NONFATAL_FAILED[@]}" "${KILLED[@]}")"
-        [[ $status -ne 0 ]] || status=1
-    elif [[ ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
-        echo "FAILED in non-fatal step(s): ${NONFATAL_FAILED[*]}"
-        names="${NONFATAL_FAILED[*]}"
-        isSelected checks && names+=" checks"
-        echo "Once fixed, rerun with: -s ${names// /,}"
+    if [[ ${#fatal[@]} -gt 0 || ${#KILLED[@]} -gt 0 || ${#NONFATAL_FAILED[@]} -gt 0 ]]; then
+        [[ ${#fatal[@]} -gt 0 ]] || echo "FAILED in non-fatal step(s): ${NONFATAL_FAILED[*]}"
         [[ $status -ne 0 ]] || status=1
     elif [[ $status -ne 0 ]]; then
         echo "FAILED (exit status $status)"
+    fi
+    if [[ $status -ne 0 ]]; then
+        # Steps that failed (or were killed) have no stamp, so -R reruns them
+        # (and whatever depends on them)
+        echo "Once fixed, resume with:"
+        echo "    $RESUME_COMMAND"
     else
         echo "Done with $TITLE."
     fi
     exit "$status"
-}
-
-# Comma-separated list of selected steps from the named step on, plus any
-# other named steps (e.g., earlier non-fatal steps that failed)
-#
-# The ingest step can't be rerun on its own (it refuses to run once raw data
-# have been ingested), so resuming from it starts from the repo step.
-# Usage: resumeSteps STEP [EXTRA_STEP...]
-resumeSteps() {
-    local name found=false result= from=$1
-    shift
-    local extra=" $* "
-    [[ "$from" == ingest ]] && from=repo
-    for name in $ALL_STEPS; do
-        [[ "$name" == "$from" ]] && found=true
-        if { $found && { isSelected "$name" || [[ "$name" == "$from" ]]; }; } || [[ "$extra" == *" $name "* ]]
-        then
-            result+="$name,"
-        fi
-    done
-    echo "${result%,}"
 }
 
 trap summary EXIT
@@ -1472,6 +1489,12 @@ for name in $ALL_STEPS; do
     banner "START $name"
     CURRENT_STEP=$name
     CURRENT_START=$(date +%s)
+    if [[ "$name" == repo ]]; then
+        clearAllStamps  # A new repo invalidates everything
+    else
+        clearStamp "$name"
+    fi
+    inputs=$(stepInputs "$name") || inputs=  # What the step uses, as it starts
     set +e
     runStep "$name" 2>&1 | tee "$LOGDIR/$name.log"
     status=${PIPESTATUS[0]}
@@ -1479,6 +1502,7 @@ for name in $ALL_STEPS; do
     end=$(date +%s)
     CURRENT_STEP=
     stepStatus=$(statusName "$status")
+    [[ "$stepStatus" == FAIL ]] || writeStamp "$name" "$inputs"
     recordStep "$name" "$CURRENT_START" "$end" "$stepStatus"
     banner "END $name: $stepStatus ($((end - CURRENT_START)) s)"
     if [[ "$stepStatus" == FAIL ]] && ! stepFailed "$name"; then

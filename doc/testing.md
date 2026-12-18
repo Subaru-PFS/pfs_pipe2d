@@ -119,8 +119,7 @@ The default rerun is `integration` and the default repo directory is
 Each step writes its log to `$PREFIX/logs/<step>.log` and appends a line
 (`STEP START END OK|FAIL|SKIP`) to `$PREFIX/timings.tsv`. At the end the script
 prints a table of step times. If a step fails, it names the step and its log,
-and gives the `-s` list to resume from there (including any drp_qa steps that
-failed earlier, and background steps that were killed).
+and prints the command to resume with (see below).
 
 
 ## Running by hand
@@ -162,7 +161,8 @@ pfs_integration_test.sh -G -T -j 4 /path/to/PREFIX
 Options: `-b BRANCH` (drp_stella_data branch), `-r RERUN`, `-d DIRNAME`,
 `-j CORES` (`-c` is a deprecated alias), `-J CORES` and `-K NUM` (background
 steps; see above), `-G`, `-m MANIFEST` (implies `-G` unless `-b` is given),
-`-f FRACTION` (fraction of SCIENCE fibers to process), `-s STEPS`, `-S`
+`-f FRACTION` (fraction of SCIENCE fibers to process), `-s STEPS`, `-R`
+(resume; see below), `-S`
 (serial: no background steps), `-F` (no forkserver; see below), `-T`, `-P`
 (profile; see below), `-W SECONDS` (wall time above which the checks WARN;
 default: the manifest's `checks.maxWallTime`).
@@ -182,22 +182,55 @@ process re-imports `pipetask` and the pipeline's modules (several seconds), and
 A failure of `measureFiberProfiles`, a drp_qa step (`*Qa`) or `export` doesn't stop the run, but
 makes the exit status nonzero (and the checks report the failed step).
 
-### Resuming a failed step
+### Resuming
 
-Fix the problem, then rerun from the failed step, listing it and the steps
-after it, e.g. after a `fiberProfiles` failure:
+Fix the problem, then run the command that the failed run printed: the same
+command, with `-R` added. For example:
 
 ```sh
-pfs_integration_test.sh -G -j 4 -s fiberProfiles,fiberProfilesQa,detectorMapQa,measureFiberProfiles,fiberNorms,fiberNormsQa,observing,observingQa,science,scienceQa,export,checks /path/to/PREFIX
+pfs_integration_test.sh -R -G -j 4 /path/to/PREFIX
 ```
+
+With `-R`, only the steps that aren't current run. Each step that succeeds
+(or is skipped) writes a stamp, `$PREFIX/state/<step>`, so the driver knows:
+
+- which steps succeeded: a step that failed, or a background step that was
+  killed when the run stopped, has no stamp, so it runs again;
+- what each step used: the stamp records a fingerprint of the step's manifest
+  sections (`steps.<step>`, plus everything at the top level but `title`,
+  `dataRoot`, `steps` and `checks`), the options that affect it (`-r`, `-d`;
+  `-f` for `ingest`; whether drp_qa is set up, for the `*Qa` steps, which are
+  skipped without it), and the identifiers of the stamps of the steps it
+  depends on. Editing a step's config in the manifest reruns that step.
+  Changing the visits or cameras of any step, or the fiberProfiles groups,
+  changes the raw data and the definitions made once per repo (the
+  fiberProfiles inputs and the science combination), so that reruns
+  everything, from a new repo.
+- what depends on what: rerunning a step gives it a new stamp, which makes
+  the steps that depend on it stale, so they run too. The dependencies are
+  listed in `etc/stepState.sh` (`dependsOn`).
+
+The checks always run. Changes to the code don't make a step stale: fixing
+the code and resuming is what `-R` is for. But each stamp records the versions
+of the set-up packages (with the `git describe` of those set up from a
+working directory), and `-R` warns about steps it keeps that were done with
+different code; rerun them with `-s` if that matters. `-R` with `-s` considers
+only the steps listed. Resuming from `ingest` (or without the repo) needs a
+new repo, so it runs everything. The first time the driver runs in a work
+directory from before the stamps existed, it adopts the steps that succeeded
+according to `timings.tsv` (without their code versions), provided the steps
+they depend on didn't run again after them.
+
+`-s` without `-R` runs exactly the steps listed, whether or not they're
+current; the steps that depend on them become stale, so a later `-R` reruns
+them.
 
 Before a step runs, its own output collections (`$RERUN/<step>` and the runs
 under it) are removed. Their certified calibs go with them, so re-certifying
 doesn't conflict. If certification still conflicts (e.g., something was
 certified by hand), the step fails and prints the `butlerDecertify.py` command
-to run. Rerunning a step does not rerun the steps that depend on it; list them
-too. `defineFiberProfilesInputs.py` and `defineCombination.py` can't be redone,
-so they are skipped if their outputs already exist.
+to run. `defineFiberProfilesInputs.py` and `defineCombination.py` can't be
+redone, so they are skipped if their outputs already exist.
 
 You can also rerun the checks alone, without touching the repo:
 
@@ -444,9 +477,10 @@ process_weekly.sh -d /path/to/weekly-data WORKDIR
 Options: `-d DATADIR` (default `$PFS_WEEKLY_DATA_DIR`), `-r RERUN` (default
 `weekly`), `-j CORES` (default 16), `-J CORES` (cores per background step;
 default 4), `-K NUM` (background steps at once; default 2), `-W SECONDS`,
-`-s STEPS`, `-V` (verify the data checksums first), and `-S`, `-F`, `-T`, `-P`
-as above. The repo is `WORKDIR/WEEKLY`. Resume a failed run with `-s` as for
-the integration test.
+`-s STEPS`, `-R` (resume), `-V` (verify the data checksums first), and `-S`,
+`-F`, `-T`, `-P` as above. The repo is `WORKDIR/WEEKLY`. A failed run prints
+the `process_weekly.sh` command to resume with (`-R`; see
+[Resuming](#resuming)).
 
 ## Weekly data
 

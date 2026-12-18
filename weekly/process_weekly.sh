@@ -10,6 +10,11 @@
 set -eo pipefail
 
 HERE=$(unset CDPATH && cd "$(dirname "$0")" && pwd)
+# shellcheck source=../etc/stepState.sh
+source "$HERE/../etc/stepState.sh"  # For resumeCommandLine
+# The driver prints this, to resume after a failure
+export PFS_PIPE2D_RESUME_COMMAND
+PFS_PIPE2D_RESUME_COMMAND=$(resumeCommandLine "$0" "$@")
 DATADIR=${PFS_WEEKLY_DATA_DIR:-}  # Directory with the data
 RERUN="weekly"  # Rerun name
 CORES=16  # Cores for the foreground steps
@@ -23,7 +28,7 @@ usage() {
 Run the PFS 2D pipeline weekly test
 
 Usage: $0 [-d DATADIR] [-r RERUN] [-j CORES] [-J CORES] [-K NUM] [-W SECONDS]
-          [-s STEPS] [-V] [-S] [-F] [-T] [-P] WORKDIR
+          [-s STEPS] [-R] [-V] [-S] [-F] [-T] [-P] WORKDIR
 
     -d DATADIR  : directory with the weekly data
                   (default: \$PFS_WEEKLY_DATA_DIR${DATADIR:+: $DATADIR})
@@ -35,6 +40,8 @@ Usage: $0 [-d DATADIR] [-r RERUN] [-j CORES] [-J CORES] [-K NUM] [-W SECONDS]
                   (default: the manifest's checks.maxWallTime)
     -s STEPS    : comma-separated list of steps to run (default: all;
                   see pfs_integration_test.sh -h)
+    -R          : resume: run only the steps that aren't current (as for
+                  pfs_integration_test.sh; a failed run prints the command)
     -V          : verify the checksums of the data (DATADIR/SHA256SUMS) first
     -S, -F, -T, -P : as for pfs_integration_test.sh (serial, no forkserver,
                   no checks, profile)
@@ -52,7 +59,7 @@ die() {
     exit 1
 }
 
-while getopts ":d:FhJ:j:K:Pr:Ss:TVW:" opt; do
+while getopts ":d:FhJ:j:K:PRr:Ss:TVW:" opt; do
     case "${opt}" in
         d) DATADIR=${OPTARG} ;;
         r) RERUN=${OPTARG} ;;
@@ -62,7 +69,7 @@ while getopts ":d:FhJ:j:K:Pr:Ss:TVW:" opt; do
         W) DRIVER_ARGS+=(-W "${OPTARG}") ;;
         s) DRIVER_ARGS+=(-s "${OPTARG}") ;;
         V) VERIFY=true ;;
-        S | F | T | P) DRIVER_ARGS+=("-${opt}") ;;
+        R | S | F | T | P) DRIVER_ARGS+=("-${opt}") ;;
         h | *) usage ;;
     esac
 done
