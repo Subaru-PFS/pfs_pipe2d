@@ -42,6 +42,8 @@ DEFAULT_TOLERANCES = (
     (r"^perf\.", {"rel": 0.5, "direction": "lower"}),
     # Counts of datasets: exact
     (r"^completeness\..*\.count$", {"abs": 0, "direction": "higher"}),
+    # Fraction of the reserved lines rejected as outliers: absolute, less is better
+    (r"RejectedFraction$", {"abs": 0.05, "direction": "lower"}),
     # Fractions (coverage, good pixels): absolute
     (r"[Ff]raction$|^completeness\.coverage\.", {"abs": 0.02, "direction": "higher"}),
     # drp_qa signed offsets (pix, km/s): absolute, either way

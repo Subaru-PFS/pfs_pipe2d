@@ -323,9 +323,37 @@ def fitMetadata(rmsX=0.02, rmsY=0.01, chi2=1000.0, dof=900.0, numLines=20000, so
             finalChi2=chi2,
             finalDof=dof,
             fitNumLines=numLines,
+            **subsetStatistics(),
         ),
         "quantum": quantum(),
     }
+
+
+def subsetStatistics(tracesXSoften=0.01, numReserved=2000, numKept=1900):
+    """Statistics of the lines and traces separately, and of all reserved lines
+
+    The traces' y statistics are NaN, as the fit records them.
+    """
+    return dict(
+        finalLinesChi2=1200.0,
+        finalLinesDof=1000,
+        finalLinesXRobustRms=0.02,
+        finalLinesYRobustRms=0.02,
+        finalLinesXSoften=0.01,
+        finalLinesYSoften=0.01,
+        finalLinesNumLines=1000,
+        finalTracesChi2=90000.0,
+        finalTracesDof=100000,
+        finalTracesXRobustRms=0.015,
+        finalTracesYRobustRms=np.nan,
+        finalTracesXSoften=tracesXSoften,
+        finalTracesYSoften=np.nan,
+        finalTracesNumLines=100000,
+        reservedAllXSoften=0.02,
+        reservedAllYSoften=0.02,
+        reservedAllNumLines=numReserved,
+        reservedNumLines=numKept,
+    )
 
 
 def iqRow(visit, arm, spectrograph, science=True):
@@ -1153,6 +1181,29 @@ def testImagePsf(manifest, world):
     assert statusOf(results, "calibQuality.imagePsf.r1.size") == Status.WARN
     assert statusOf(results, "calibQuality.imagePsf.b1.traceCorrection") == Status.FAIL
     assert statusOf(results, "calibQuality.imagePsf.r1.traceCorrection") == Status.PASS
+
+
+def testSubsetMetrics(manifest, world):
+    """Statistics of the lines and traces separately are recorded as metrics"""
+    dataId = dict(step="science", visit=SCIENCE_VISITS[0], arm="b")
+    adjust = copy.deepcopy(world.get("reduceExposure_metadata", **dataId))
+    adjust["reduceExposure:adjustDetectorMap"].update(subsetStatistics(tracesXSoften=0.08, numKept=1500))
+    world.replace(adjust, "reduceExposure_metadata", **dataId)
+    context = makeContext(manifest, world.butler)
+    runChecks(context, pattern="calibQuality.detectorMap*")
+    metrics = context.metrics
+    fit = "calibQuality.detectorMap.b1"
+    assert metrics[f"{fit}.finalLinesReducedChi2"] == pytest.approx(1.2)
+    assert metrics[f"{fit}.finalTracesReducedChi2"] == pytest.approx(0.9)
+    assert metrics[f"{fit}.finalTracesXSoften"] == pytest.approx(0.01)
+    assert f"{fit}.finalTracesYSoften" not in metrics  # Traces don't measure y
+    assert metrics[f"{fit}.reservedRejectedFraction"] == pytest.approx(0.05)
+    adjustment = f"calibQuality.adjustment.{SCIENCE_VISITS[0]}.b1"
+    assert metrics[f"{adjustment}.finalTracesXSoften"] == pytest.approx(0.08)
+    assert metrics[f"{adjustment}.reservedRejectedFraction"] == pytest.approx(0.25)
+    assert metrics[f"{adjustment}.reservedAllYSoften"] == pytest.approx(0.02)
+    # Older metadata, without the statistics, gives no metrics
+    assert not any("finalLines" in name for name in metrics if f".{SCIENCE_VISITS[1]}." in name)
 
 
 def testImagePsfTraceCorrectionInvalid(manifest, world):
@@ -2029,15 +2080,41 @@ calibQuality.adjustment.21.r1.reservedXSoften
 calibQuality.adjustment.21.r1.reservedYRobustRms
 calibQuality.adjustment.21.r1.reservedYSoften
 calibQuality.detectorMap.b1.fiberFraction
+calibQuality.detectorMap.b1.finalLinesNumLines
+calibQuality.detectorMap.b1.finalLinesReducedChi2
+calibQuality.detectorMap.b1.finalLinesXRobustRms
+calibQuality.detectorMap.b1.finalLinesXSoften
+calibQuality.detectorMap.b1.finalLinesYRobustRms
+calibQuality.detectorMap.b1.finalLinesYSoften
+calibQuality.detectorMap.b1.finalTracesNumLines
+calibQuality.detectorMap.b1.finalTracesReducedChi2
+calibQuality.detectorMap.b1.finalTracesXRobustRms
+calibQuality.detectorMap.b1.finalTracesXSoften
 calibQuality.detectorMap.b1.fitNumLines
 calibQuality.detectorMap.b1.reducedChi2
+calibQuality.detectorMap.b1.reservedAllXSoften
+calibQuality.detectorMap.b1.reservedAllYSoften
+calibQuality.detectorMap.b1.reservedRejectedFraction
 calibQuality.detectorMap.b1.reservedXRobustRms
 calibQuality.detectorMap.b1.reservedXSoften
 calibQuality.detectorMap.b1.reservedYRobustRms
 calibQuality.detectorMap.b1.reservedYSoften
 calibQuality.detectorMap.r1.fiberFraction
+calibQuality.detectorMap.r1.finalLinesNumLines
+calibQuality.detectorMap.r1.finalLinesReducedChi2
+calibQuality.detectorMap.r1.finalLinesXRobustRms
+calibQuality.detectorMap.r1.finalLinesXSoften
+calibQuality.detectorMap.r1.finalLinesYRobustRms
+calibQuality.detectorMap.r1.finalLinesYSoften
+calibQuality.detectorMap.r1.finalTracesNumLines
+calibQuality.detectorMap.r1.finalTracesReducedChi2
+calibQuality.detectorMap.r1.finalTracesXRobustRms
+calibQuality.detectorMap.r1.finalTracesXSoften
 calibQuality.detectorMap.r1.fitNumLines
 calibQuality.detectorMap.r1.reducedChi2
+calibQuality.detectorMap.r1.reservedAllXSoften
+calibQuality.detectorMap.r1.reservedAllYSoften
+calibQuality.detectorMap.r1.reservedRejectedFraction
 calibQuality.detectorMap.r1.reservedXRobustRms
 calibQuality.detectorMap.r1.reservedXSoften
 calibQuality.detectorMap.r1.reservedYRobustRms

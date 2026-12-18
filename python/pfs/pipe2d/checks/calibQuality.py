@@ -175,6 +175,53 @@ def _rmsResults(
             yield Result(threshold.status(value), message, name=name)
 
 
+def _subsetMetrics(context: Context, prefix: str, metadata: Any, section: str) -> None:
+    """Record metrics for the lines and traces of a fit separately
+
+    The overall statistics mix many trace points (which measure only x) with
+    far fewer lines, which have different errors, so a problem with either
+    is diluted. The fit records the statistics of the final fit for the
+    lines and traces separately (``finalLines*``, ``finalTraces*``; no
+    parameters subtracted from the degrees of freedom). The ``reserved*``
+    statistics are after the outlier rejection of the fit, so they don't
+    show a fit that gets worse by rejecting more; ``reservedAll*`` are for
+    all the reserved lines, before the rejection.
+
+    Statistics that the fit doesn't record (e.g., from an older drp_stella,
+    or the traces' y) are not recorded (see `Context.addMetric`).
+
+    Parameters
+    ----------
+    context : `Context`
+        Context for the checks.
+    prefix : `str`
+        Prefix for the metric names.
+    metadata : `lsst.pipe.base.TaskMetadata` or `dict`
+        Task metadata.
+    section : `str`
+        Section of the metadata with the fit statistics.
+    """
+    for subset, quantities in (
+        ("finalLines", ("XRobustRms", "YRobustRms", "XSoften", "YSoften", "NumLines")),
+        ("finalTraces", ("XRobustRms", "XSoften", "NumLines")),
+    ):
+        chi2 = getMetadataValue(metadata, section, f"{subset}Chi2")
+        dof = getMetadataValue(metadata, section, f"{subset}Dof")
+        if isFinite(chi2) and isFinite(dof) and dof > 0:
+            context.addMetric(f"{prefix}.{subset}ReducedChi2", chi2 / dof)
+        for quantity in quantities:
+            value = getMetadataValue(metadata, section, subset + quantity)
+            context.addMetric(f"{prefix}.{subset}{quantity}", value)
+
+    for quantity in ("XSoften", "YSoften"):
+        value = getMetadataValue(metadata, section, "reservedAll" + quantity)
+        context.addMetric(f"{prefix}.reservedAll{quantity}", value)
+    numReserved = getMetadataValue(metadata, section, "reservedAllNumLines")
+    numKept = getMetadataValue(metadata, section, "reservedNumLines")
+    if isFinite(numReserved) and isFinite(numKept) and numReserved > 0:
+        context.addMetric(f"{prefix}.reservedRejectedFraction", 1.0 - numKept / numReserved)
+
+
 @register("calibQuality", "detectorMap")
 def checkDetectorMap(context: Context) -> Iterator[Result]:
     """Check the quality of the detectorMap fit for each camera"""
@@ -193,6 +240,7 @@ def checkDetectorMap(context: Context) -> Iterator[Result]:
         yield from _rmsResults(
             context, prefix, f"detectorMap {camera}", metadata, section, camera, "detectorMap"
         )
+        _subsetMetrics(context, prefix, metadata, section)
 
         chi2 = getMetadataValue(metadata, section, "finalChi2")
         dof = getMetadataValue(metadata, section, "finalDof")
@@ -297,6 +345,7 @@ def _adjustmentResults(
                 name=f"{visit}.{camera}",
             )
             continue
+        _subsetMetrics(context, f"{prefix}.{visit}.{camera}", metadata, ADJUST_DETECTORMAP_SECTION)
         for result in _rmsResults(
             context,
             f"{prefix}.{visit}.{camera}",
