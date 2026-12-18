@@ -22,7 +22,7 @@ raw:
   ramps: raw/ramps
 calibs:
   nirDark:                      # copied from the production calibs: they take hours to build
-    - {type: nirDark, path: calibs/nirDark}   # TODO: types from the IRP ratios of the n ramps
+    - {type: nirDark_irp4, path: calibs/nirDark}   # all the n ramps are IRP4 (W_H4IRPN = 4)
   makePfsCalibs: [badRefPixels, h4Linearity]
 steps:
   bias:                         # m uses the r bias and dark
@@ -35,6 +35,7 @@ steps:
     visits: [148139, 148145]
     cameraVisits:
       m: [148146, 148148]
+      n: [148548, 148550]       # ImageQuality sequence: the bootstrap sequence is IRP1 for n
     config:
       - "bootstrap:targetType=[ENGINEERING]"
       - "bootstrap:profiles.profileRadius=2"
