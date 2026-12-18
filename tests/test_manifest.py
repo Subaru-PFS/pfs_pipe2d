@@ -316,6 +316,63 @@ class TestManifest:
         with pytest.raises(ValueError):
             manifest.resolve("checks.maxWallTime")
 
+    def testFingerprint(self, manifest, tmp_path):
+        base = {step: manifest.fingerprint([step]) for step in ("bias", "bootstrap", "science", "checks")}
+        assert len(set(base.values())) == len(base)
+        assert all(len(value) == 16 for value in base.values())
+        assert manifest.fingerprint(["bootstrap", "bias"]) != base["bias"]
+
+        def fingerprints(path):
+            other = Manifest.read(path)
+            return {step: other.fingerprint([step]) for step in base}
+
+        directory = tmp_path / "other"
+        directory.mkdir()
+        # Reformatting and the cosmetic or location keys change nothing
+        assert fingerprints(writeManifest(directory, title="Other title", dataRoot="/elsewhere")) == base
+        data = yaml.safe_load(MANIFEST)
+        with open(directory / "manifest.yaml", "w") as fd:
+            yaml.safe_dump(data, fd, sort_keys=True, default_flow_style=True)
+        assert fingerprints(directory / "manifest.yaml") == base
+        # A step's section affects only that step
+        changed = fingerprints(updateStep(directory, "bootstrap", {"visits": [110, 112]}))
+        assert changed["bootstrap"] != base["bootstrap"]
+        assert {step: changed[step] for step in ("bias", "science", "checks")} == {
+            step: base[step] for step in ("bias", "science", "checks")
+        }
+        # The checks section affects only the checks
+        changed = fingerprints(writeManifest(directory, checks={"maxWallTime": 999}))
+        assert changed["checks"] != base["checks"]
+        assert changed["bias"] == base["bias"]
+        # Common contents affect every step
+        changed = fingerprints(
+            writeManifest(directory, validity={"begin": "2026-10-16T00:00:00", "end": "2026-12-01T00:00:00"})
+        )
+        assert all(changed[step] != base[step] for step in base)
+
+    def testFingerprintDefinitions(self, manifest, tmp_path):
+        base = manifest.fingerprint(["ingest"], definitions=True)
+        assert base != manifest.fingerprint(["ingest"])
+        directory = tmp_path / "other"
+        directory.mkdir()
+
+        def changed(step, contents):
+            return Manifest.read(updateStep(directory, step, contents)).fingerprint(["ingest"], True)
+
+        # Visits, cameras and groups of any step change it
+        assert changed("science", {"visits": [140, 141, 143]}) != base
+        assert changed("science", {"visits": [140, 141, 142], "cameras": ["b1"]}) != base
+        steps = yaml.safe_load(MANIFEST)["steps"]
+        groups = steps["fiberProfiles"]["groups"]
+        regrouped = [
+            {"bright": groups[0]["bright"], "dark": 128},
+            {"bright": groups[1]["bright"], "dark": "118..119"},
+        ]
+        assert changed("fiberProfiles", {"groups": regrouped}) != base
+        # The same visits written differently, or other config, don't
+        assert changed("science", {"visits": [140, 141, 142], "config": steps["science"]["config"]}) == base
+        assert changed("bootstrap", {**steps["bootstrap"], "config": ["bootstrap:other=1"]}) == base
+
     def testRawFiles(self, manifest, tmp_path):
         sps = os.path.join(str(tmp_path), "raw", "sps")
         assert manifest.rawFiles("bias") == [

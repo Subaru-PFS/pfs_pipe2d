@@ -12,6 +12,7 @@ interface (``pfsManifest.py``), designed for consumption by shell scripts.
 import argparse
 import datetime
 import glob
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,13 @@ NIR_DARK_TYPES = ("nirDark", "nirDark_irp4")
 
 DEFAULT_TITLE = "integration test"
 """Default title of the test, for banners and reports"""
+
+FINGERPRINT_EXCLUDE = ("title", "dataRoot", "steps", "checks")
+"""Top-level keys that don't affect the products of every step
+
+``steps`` and ``checks`` affect only the steps named; the title is cosmetic;
+and the data root says where the data are, not what they are.
+"""
 
 
 def _parseVisitElement(spec: Any) -> list[int]:
@@ -1001,6 +1009,61 @@ class Manifest:
                 raise KeyError(f"Key {key!r} not found in manifest {self.path}")
         return value
 
+    def definitionInputs(self) -> dict[str, Any]:
+        """Return what the data definitions of a repo depend on
+
+        The raw data ingested, the trimming of the pfsConfigs, and the
+        definitions made once per repo (the fiberProfiles inputs and the
+        science combination) depend on the visits of each camera of every
+        step, and on the fiberProfiles groups.
+
+        Returns
+        -------
+        inputs : `dict`
+            The visits of each camera of each step, and each step's groups.
+        """
+        stepSections = self.data.get("steps") or {}
+        return {
+            "cameraVisits": {
+                step: {camera: sorted(visits) for camera, visits in self._cameraVisits[step].items()}
+                for step in self.steps
+            },
+            "groups": {step: (stepSections.get(step) or {}).get("groups") for step in self.steps},
+        }
+
+    def fingerprint(self, steps: Iterable[str] = (), definitions: bool = False) -> str:
+        """Return a fingerprint of the manifest contents that affect steps
+
+        The fingerprint covers the top-level contents that affect every step
+        (all but those in `FINGERPRINT_EXCLUDE`), and the sections of the
+        named steps (``steps.STEP``; or the top-level ``checks``, for
+        ``checks``). It changes if any of those change, but not if the
+        formatting of the file changes.
+
+        Parameters
+        ----------
+        steps : iterable of `str`, optional
+            Steps whose sections to include. A step without a section is
+            allowed (its absence is part of the fingerprint).
+        definitions : `bool`, optional
+            Include the `definitionInputs` (for the ingest step)?
+
+        Returns
+        -------
+        fingerprint : `str`
+            Hexadecimal digest (16 characters).
+        """
+        common = {key: value for key, value in self.data.items() if key not in FINGERPRINT_EXCLUDE}
+        stepSections = self.data.get("steps") or {}
+        sections = {
+            step: self.data.get("checks") if step == "checks" else stepSections.get(step) for step in steps
+        }
+        contents = {"common": common, "steps": sections}
+        if definitions:
+            contents["definitions"] = self.definitionInputs()
+        text = json.dumps(contents, sort_keys=True, default=str)
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
+
     def resolve(self, key: str) -> str:
         """Return an absolute path from the manifest
 
@@ -1281,6 +1344,14 @@ def makeParser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("rawFiles", help="Absolute paths of raw files (one per line)")
     cmd.add_argument("--step", help="Step (default: all steps)")
 
+    cmd = sub.add_parser("fingerprint", help="Fingerprint of the contents that affect the named steps")
+    cmd.add_argument("steps", nargs="*", help="Steps whose sections to include")
+    cmd.add_argument(
+        "--definitions",
+        action="store_true",
+        help="Include the visits of every step and the fiberProfiles groups (for the ingest step)",
+    )
+
     sub.add_parser("validate", help="Check that all raw and pfsConfig files exist")
     return parser
 
@@ -1347,6 +1418,8 @@ def run(manifest: Manifest, args: argparse.Namespace) -> tuple[list[str], int]:
         return [manifest.resolve(args.key)], 0
     if command == "rawFiles":
         return manifest.rawFiles(args.step), 0
+    if command == "fingerprint":
+        return [manifest.fingerprint(args.steps, args.definitions)], 0
     if command == "validate":
         problems = manifest.validate()
         return problems, 1 if problems else 0
