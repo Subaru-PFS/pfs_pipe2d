@@ -102,11 +102,11 @@ steps:
   science:                      # -> pfsCoadd, one per pfsDesign
     cameraVisits:               # SSP_CO (b, r, n; 370-800 s): 6 designs x 2 visits, from PFS/weekly_hilo
       b: [149481, 149482, 149485, 149486, 149633, 149634, 149658, 149659, 149682, 149683, 149689, 149690,
-          150780, 150781, 150784, 150785]
+          150780, 150781]
       r: [149481, 149482, 149485, 149486, 149633, 149634, 149658, 149659, 149682, 149683, 149689, 149690]
-      m: [150780, 150781, 150784, 150785]   # SSP_GA_m31 test (b, m, n; 450 s; IIS He around/during)
+      m: [150780, 150781]   # SSP_GA_m31 test (b, m, n; 450 s); not 150784/5 (IIS He lit during them)
       n: [149481, 149482, 149485, 149486, 149633, 149634, 149658, 149659, 149682, 149683, 149689, 149690,
-          150780, 150781, 150784, 150785]
+          150780, 150781]
     config: ["reduceExposure:doApplySkyNorms=False"]
 checks:
   maxWallTime: 14400            # seconds; exceeding it is a WARN, never a FAIL
