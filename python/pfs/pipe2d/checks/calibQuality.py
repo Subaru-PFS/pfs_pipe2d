@@ -5,8 +5,9 @@ detectorMap fit (from ``fitDetectorMap_metadata`` and ``detectorMapLines``),
 the detectorMap adjustments in the science reductions, the fiberProfiles and
 the fiberNorms.
 
-All thresholds here are INITIAL VALUES, to be tuned after the first server run;
-they can be overridden in the manifest's ``checks.thresholds``.
+The detectorMap adjustment thresholds were tuned on the first full weekly
+run (weekly-test2); the others are initial values. All can be overridden in
+the manifest's ``checks.thresholds``.
 
 The bootstrap step records nothing in its task metadata; it is checked only
 for completeness (and implicitly by the detectorMap fit, which starts from it).
@@ -37,10 +38,18 @@ THRESHOLDS = {
     "detectorMapReducedChi2": Threshold(warn=3.0, fail=20.0),
     "detectorMapNumLines": Threshold(warn=5000, fail=1000, higherIsWorse=False),
     "detectorMapFiberFraction": Threshold(warn=0.95, fail=0.90, higherIsWorse=False),
+    # Science adjustments, weekly-test2 (Run 30): reserved robust RMS <= 0.074 (x), 0.095 (y; b);
+    # softening <= 0.060 (n)
     "adjustRmsX": Threshold(warn=0.1, fail=0.3, unit="pix"),
-    "adjustRmsY": Threshold(warn=0.1, fail=0.3, unit="pix"),
-    "adjustSoftenX": Threshold(warn=0.05, fail=0.15, unit="pix"),
-    "adjustSoftenY": Threshold(warn=0.05, fail=0.15, unit="pix"),
+    "adjustRmsY": Threshold(warn=0.13, fail=0.3, unit="pix"),
+    "adjustSoftenX": Threshold(warn=0.08, fail=0.15, unit="pix"),
+    "adjustSoftenY": Threshold(warn=0.08, fail=0.15, unit="pix"),
+    # Adjustments of the single-lamp detectorMap exposures, weekly-test2: robust RMS <= 0.107 (x; Ar in
+    # n1); softening <= 0.104 (x; m3)
+    "validationRmsX": Threshold(warn=0.15, fail=0.3, unit="pix"),
+    "validationRmsY": Threshold(warn=0.15, fail=0.3, unit="pix"),
+    "validationSoftenX": Threshold(warn=0.13, fail=0.25, unit="pix"),
+    "validationSoftenY": Threshold(warn=0.13, fail=0.25, unit="pix"),
     "fiberProfilesFraction": Threshold(warn=0.99, fail=0.95, higherIsWorse=False),
     "fiberNormsFiniteFraction": Threshold(warn=0.99, fail=0.95, higherIsWorse=False),
     "imagePsfSizeHigh": Threshold(warn=1.4, fail=2.0, unit="pix"),
@@ -148,7 +157,7 @@ def _rmsResults(
     unity. Unlike the RMS, it isn't inflated by measurement noise, so it
     characterizes systematic problems with the model.
 
-    ``thresholdPrefix`` is ``detectorMap`` or ``adjust``.
+    ``thresholdPrefix`` is ``detectorMap``, ``adjust`` or ``validation``.
 
     A fit to traces alone (e.g., the adjustment of a quartz) doesn't measure
     anything in y, so the y statistics are skipped.
@@ -294,7 +303,12 @@ def _fiberFraction(context: Context, camera: str) -> Result:
 
 
 def _adjustmentResults(
-    context: Context, step: str, visits: list[int], prefix: str, allowNoLines: bool = False
+    context: Context,
+    step: str,
+    visits: list[int],
+    prefix: str,
+    allowNoLines: bool = False,
+    thresholdPrefix: str = "adjust",
 ) -> Iterator[Result]:
     """Check the detectorMap adjustments of the reductions of a step
 
@@ -312,6 +326,9 @@ def _adjustmentResults(
         Is it acceptable for an exposure to have no usable lines (e.g., an
         arc whose lamp has no lines in an arm)? If so, a failed adjustment
         with no good lines is skipped rather than a warning.
+    thresholdPrefix : `str`
+        Prefix of the names of the thresholds for the robust RMS and
+        softening (``adjust`` or ``validation``).
     """
     refs = context.queryStep("reduceExposure_metadata", step, visit=visits)
     if not refs:
@@ -353,7 +370,7 @@ def _adjustmentResults(
             metadata,
             ADJUST_DETECTORMAP_SECTION,
             camera,
-            "adjust",
+            thresholdPrefix,
         ):
             result.name = f"{visit}.{result.name}"
             yield result
@@ -387,7 +404,12 @@ def checkDetectorMapValidation(context: Context) -> Iterator[Result]:
     visits = context.visits("detectorMap")
     # Not every lamp has lines in every arm (e.g., Ar in b)
     yield from _adjustmentResults(
-        context, "detectorMapQa", visits, "calibQuality.detectorMapValidation", allowNoLines=True
+        context,
+        "detectorMapQa",
+        visits,
+        "calibQuality.detectorMapValidation",
+        allowNoLines=True,
+        thresholdPrefix="validation",
     )
 
 

@@ -1312,6 +1312,50 @@ def testDetectorMapValidation(manifest, world):
     assert statusOf(results, "calibQuality.detectorMapValidation") == Status.SKIP
 
 
+def testValidationThresholds(manifest, world):
+    """The detectorMap exposures have looser thresholds than the science exposures"""
+    for step, visit in (("detectorMapQa", 10), ("science", 20)):
+        adjust = copy.deepcopy(world.get("reduceExposure_metadata", step=step, visit=visit, arm="b"))
+        adjust["reduceExposure:adjustDetectorMap"].update(reservedXSoften=0.1, reservedYRobustRms=0.14)
+        world.replace(adjust, "reduceExposure_metadata", step=step, visit=visit, arm="b")
+    results = runChecks(makeContext(manifest, world.butler), tiers=["calibQuality"])
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.softenX") == Status.PASS
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.rmsY") == Status.PASS
+    assert statusOf(results, "calibQuality.detectorMapAdjustment.20.b1.softenX") == Status.WARN
+    assert statusOf(results, "calibQuality.detectorMapAdjustment.20.b1.rmsY") == Status.WARN
+    # The validation thresholds can be overridden separately
+    manifest.checks["thresholds"] = {"validationSoftenX": {"warn": 0.05}}
+    results = runChecks(makeContext(manifest, world.butler), pattern="calibQuality.detectorMapValidation")
+    assert statusOf(results, "calibQuality.detectorMapValidation.10.b1.softenX") == Status.WARN
+
+
+def testFiberProfilesWingExcess(manifest, world):
+    """Only a wing excess over drp_qa's FAIL limit is a WARN"""
+    fibers = world.get("fiberProfilesQaFibers", arm="b").copy()
+    fibers["wingExcess"] = 0.03  # Over drp_qa's WARN limit, under its FAIL limit
+    world.replace(fibers, "fiberProfilesQaFibers", arm="b")
+    context = makeContext(manifest, world.butler)
+    results = runChecks(context, pattern="drpQa.fiberProfiles")
+    result = resultsById(results)["drpQa.fiberProfiles.b1"]
+    assert result.status == Status.PASS
+    assert f"warn 0.01: {len(fibers)}, over fail 0.05: 0" in result.message
+    assert context.metrics["drpQa.fiberProfiles.b1.maxWingExcess"] == pytest.approx(0.03)
+    fibers.loc[fibers.index[0], "wingExcess"] = 0.06
+    world.replace(fibers, "fiberProfilesQaFibers", arm="b")
+    results = runChecks(makeContext(manifest, world.butler), pattern="drpQa.fiberProfiles")
+    assert statusOf(results, "drpQa.fiberProfiles.b1") == Status.WARN
+    assert statusOf(results, "drpQa.fiberProfiles.r1") == Status.PASS
+
+
+def testPerformanceNirCalibs(manifest, world):
+    """The RUNs of makePfsCalibs.py in the nirCalibs step have no task metadata, and aren't a WARN"""
+    run = f"{RERUN}/nirCalibs/makePfsCalibs/PFS/h4LinearityGen.20000101a/20261219T040400Z"
+    world.butler.put(object(), "h4Linearity", run, arm="n", spectrograph=1)
+    results = runChecks(makeContext(manifest, world.butler), tiers=["performance"], pattern="*tasks")
+    assert not [result for result in results if "nirCalibs" in result.id]
+    assert problems(results) == []
+
+
 def testTotalWallTime():
     """Overlapping (background) steps aren't double-counted, nor gaps counted"""
     timings = {

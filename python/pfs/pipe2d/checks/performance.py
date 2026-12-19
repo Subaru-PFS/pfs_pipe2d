@@ -297,6 +297,14 @@ def quantumStats(metadata: Any) -> dict[str, Any]:
     }
 
 
+NON_PIPETASK_STEPS = frozenset({"nirCalibs"})
+"""Steps whose RUNs aren't written by pipetask, so have no task metadata
+
+The ``nirCalibs`` step ingests files and runs ``makePfsCalibs.py``, whose
+RUNs have timestamps like those of pipetask.
+"""
+
+
 def _stepOfRun(context: Context, run: str) -> str | None:
     """Return the step name of a pipetask output RUN, or `None`"""
     prefix = context.rerun + "/"
@@ -304,6 +312,8 @@ def _stepOfRun(context: Context, run: str) -> str | None:
         return None
     components = run.removeprefix(prefix).split("/")
     if len(components) < 2 or not TIMESTAMP_REGEX.match(components[-1]):
+        return None
+    if components[0] in NON_PIPETASK_STEPS:
         return None
     return "/".join(components[:-1])
 

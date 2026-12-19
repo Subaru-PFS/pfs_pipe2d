@@ -245,8 +245,11 @@ def checkReductionStats(context: Context) -> Iterator[Result]:
 def checkFiberProfilesQa(context: Context) -> Iterator[Result]:
     """Check the fiberProfiles calibration with drp_qa's fiberProfilesQa
 
-    Profiles with a wing excess over drp_qa's FAIL limit only ``WARN``: even
-    production calibrations exceed it on several detectors.
+    A camera with a profile whose wing excess is over drp_qa's FAIL limit only
+    ``WARN``s: even production calibrations exceed it on several detectors.
+    Profiles over drp_qa's WARN limit are common (every camera of the first
+    weekly run had a few, up to 0.035 for n), so they are only counted; the
+    maximum is a metric, for regression.
     """
     modules, reason = loadDrpQa()
     if modules is None:
@@ -290,10 +293,12 @@ def checkFiberProfilesQa(context: Context) -> Iterator[Result]:
         maxExcess = float(np.max(excess))
         context.addMetric(f"drpQa.fiberProfiles.{camera}.maxWingExcess", maxExcess)
         numOver = int(np.sum(excess > limits.warn))
-        status = Status.WARN if numOver > 0 else Status.PASS
+        numFail = int(np.sum(excess > limits.fail))
+        status = Status.WARN if numFail > 0 else Status.PASS
         message = (
-            f"fiberProfiles {camera}: max wing excess {maxExcess:.3f}, {numOver} measured profiles over "
-            f"{limits.warn:g} (drp_qa warn {limits.warn:g}, fail {limits.fail:g}; reported as WARN at most)"
+            f"fiberProfiles {camera}: max wing excess {maxExcess:.3f}; measured profiles over "
+            f"drp_qa warn {limits.warn:g}: {numOver}, over fail {limits.fail:g}: {numFail} "
+            "(WARN if any over fail)"
         )
         yield Result(status, message, name=camera)
 

@@ -393,9 +393,9 @@ tiers:
 |---|---|
 | `completeness` | Every calib certified; every product each step should write, per camera/visit; fiber/target coverage of pfsMerged, pfsCalibrated, pfsCoadd |
 | `sanity` | Pixel checks on pfsMerged, pfsArm, pfsCalibrated, pfsCoadd (unmasked fraction over b+r, finite positive variance, sky, LSF); flux standards fitted by fitFluxReference |
-| `calibQuality` | imagePsf size, and that the detectorMap fit corrected its traces with it (and how much of the correction was interpolated over an unreliable PSF model); detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening); metrics only, for regression: the lines and traces of each fit separately, and the reserved lines before outlier rejection; fiberProfiles coverage; fiberNorms |
-| `drpQa` | drp_qa's own `gate` per image of each per-exposure `*Qa` step; `reductionStats`; fiberProfilesQa wing excess (WARN at most); slit offset outliers (per MTP ferrule, drp_qa's `flagOutliers`) of the certified detectorMap. SKIP if drp_qa isn't set up |
-| `performance` | Step status and wall time from `timings.tsv` (the total is the time covered by the steps, which may overlap; over `maxWallTime` is a WARN); per-task CPU and max RSS |
+| `calibQuality` | imagePsf size, and that the detectorMap fit corrected its traces with it (and how much of the correction was interpolated over an unreliable PSF model); detectorMap fit (reserved robust RMS and softening, chi^2, lines, fibers used); science detectorMap adjustment (RMS, softening), and the adjustment of each detectorMap exposure with the certified detectorMap (`validation*` thresholds: single-lamp exposures are looser); metrics only, for regression: the lines and traces of each fit separately, and the reserved lines before outlier rejection; fiberProfiles coverage; fiberNorms |
+| `drpQa` | drp_qa's own `gate` per image of each per-exposure `*Qa` step; `reductionStats`; fiberProfilesQa wing excess (WARN if a profile is over drp_qa's FAIL limit); slit offset outliers (per MTP ferrule, drp_qa's `flagOutliers`) of the certified detectorMap. SKIP if drp_qa isn't set up |
+| `performance` | Step status and wall time from `timings.tsv` (the total is the time covered by the steps, which may overlap; over `maxWallTime` is a WARN); per-task CPU and max RSS (not for `nirCalibs`, which runs no pipetask) |
 | `regression` | Metrics against `checks/baseline.json` |
 
 Statuses: `PASS`, `WARN`, `FAIL`, `SKIP` (couldn't be evaluated). The exit
