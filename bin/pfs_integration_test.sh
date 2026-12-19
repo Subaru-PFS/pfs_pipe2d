@@ -1054,17 +1054,32 @@ runExposureQa() {
 # failed per-exposure adjustment of the detectorMap isn't fatal: it's recorded
 # in the metadata, which the checks read.
 step_detectorMapQa() {
-    local where
+    local where pipeline inputs labels
     [[ -n "${DRP_QA_DIR:-}" ]] || skipStep "drp_qa is not set up"
     cleanCollections "$RERUN/detectorMapQa"
     where=$(manifest where detectorMap)
-    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMapQa" \
-        -p "$DRP_STELLA_DIR/pipelines/reduceExposure.yaml#isr,cosmicray,reduceExposure" -d "$where" \
+    pipeline="$DRP_STELLA_DIR/pipelines/reduceExposure.yaml"
+    # Reuse the detectorMap step's ISR and CR masks (postISRCCD, crMask) if they
+    # were made with reduceExposure.yaml's configs. Its CR grouping is ignored:
+    # the detectorMap step treats each exposure separately, which is what
+    # reduceExposure.yaml's "auto" grouping does for arcs of different lamps
+    # (grouping those would flag the lines as CRs).
+    if run pfsCompareConfigs.py "$DATASTORE" "$RERUN/detectorMap" "$pipeline" isr cosmicray \
+        --instrument "$INSTRUMENT" --ignore cosmicray:grouping
+    then
+        inputs="$RAW,$CALIB,$RERUN/detectorMap"
+        labels=reduceExposure
+    else
+        warn "The detectorMap step's isr/cosmicray configs differ from $pipeline's; redoing them"
+        inputs="$RAW,$CALIB"
+        labels=isr,cosmicray,reduceExposure
+    fi
+    run "${PIPETASK[@]}" -i "$inputs" -o "$RERUN/detectorMapQa" -p "$pipeline#$labels" -d "$where" \
         -c reduceExposure:requireAdjustDetectorMap=False \
         -c reduceExposure:doApplyFiberNorms=False \
         -c reduceExposure:doApplySkyNorms=False
     # Same inputs, so it can extend the output collection
-    run "${PIPETASK[@]}" -i "$RAW,$CALIB" -o "$RERUN/detectorMapQa" \
+    run "${PIPETASK[@]}" -i "$inputs" -o "$RERUN/detectorMapQa" \
         -p "$DRP_QA_DIR/pipelines/drpQA.yaml#imageQualityQa,dmLineResiduals,reductionStats" -d "$where"
 }
 
