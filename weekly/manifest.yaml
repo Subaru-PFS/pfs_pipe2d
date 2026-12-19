@@ -111,3 +111,6 @@ steps:
 checks:
   maxWallTime: 14400            # seconds; exceeding it is a WARN, never a FAIL
   baseline: baseline.json
+  thresholds:
+    tracePsfCorrectionInvalid:  # the n3 PSF model is unreliable at the low and high rows: 0.57 in
+      n: {warn: 0.7}            # weekly-test2, as in the Run 30 fit (Ne + Ar)
