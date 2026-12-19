@@ -1110,7 +1110,7 @@ step_scienceQa() {
 step_export() {
     [[ -n "$EXPORT" && "$EXPORT" != / ]] || die "Bad export directory: '$EXPORT'"
     run rm -rf "$EXPORT"
-    run exportPfsProducts.py -b "$DATASTORE" -i "$INST/raw/pfsConfig,$RERUN/science" -o "$EXPORT"
+    run exportPfsProducts.py -b "$DATASTORE" -i "$INST/raw/pfsConfig,$RERUN/science" -o "$EXPORT" -j "$CORES"
 }
 
 step_checks() {
