@@ -1,6 +1,6 @@
 """Sanity checks on the science products
 
-These are ported from the Gen2 weekly test (``pfs.pipe2d.weekly.test_weekly``)
+These are ported from the old (Gen2) weekly test,
 and kept cheap: they read the merged and flux-calibrated spectra of the
 science visits, the coadds, and the pfsArm of one science visit.
 
