@@ -13,6 +13,12 @@ To install the full LSST software stack as well as the PFS 2D pipeline, use `ins
 If you have already installed and `setup` the LSST software stack, you can use `build_pfs.sh` to build and install just the PFS 2D pipeline.
 
 
+Testing
+-------
+
+To run the integration and weekly tests, see [doc/testing.md](doc/testing.md).
+
+
 Docker
 ------
 

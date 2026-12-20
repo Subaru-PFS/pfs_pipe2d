@@ -15,6 +15,10 @@ the directory in which to write the profiles::
     export PFS_PIPE2D_PROFILE=/path/to/profiles
     pipetask run ...
 
+Python imports ``usercustomize`` only if user site customization is enabled
+(not with ``PYTHONNOUSERSITE`` or ``python -s``). A process forked from a
+sampled one (e.g., by ``pipetask``'s forkserver) starts its own sampler.
+
 Each process writes a file of "collapsed" stacks (one line per distinct
 stack: frames from the root, separated by ``;``, then the number of
 milliseconds), which can be viewed with tools like speedscope or
