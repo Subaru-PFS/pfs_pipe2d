@@ -37,7 +37,9 @@ MERGE_MESSAGE_REGEX = re.compile(
 )
 """Merged message regular expression (`re.Pattern`).
 The regular expression of the standard message generated when a ticket branch
-is merged to master.
+is merged to master. It is matched against the first line of the commit
+message only: merge commits may have a body (e.g., a pull request title or a
+``Co-Authored-By`` trailer).
 """
 
 TAG_REGEX = re.compile(r"^w\.(\d{4})\.(\d{2}[a-zA-Z]*)$")
@@ -104,7 +106,7 @@ def getTicketsForTags(repo, branchName: str, shaTag) -> "Dict[str, Set[str]]":
             tagTickets[currentTag] = tickets
             currentTag = shaTag[sha]
             tickets = set()
-        message = getCommitMessage(commit)
+        message = getCommitMessage(commit).split("\n", 1)[0].strip()
         m = MERGE_MESSAGE_REGEX.match(message)
         if m and len(m.groups()) == 1:
             ticketName = m.group(1)
