@@ -2,11 +2,12 @@ import argparse
 import datetime
 import dbm
 import io
+import json
 import os
 import re
 from collections import defaultdict
 from html import escape as hescape
-from typing import Dict, Set, Tuple
+from typing import Dict, NamedTuple, Set, Tuple
 from urllib.error import HTTPError
 
 import lsst.log
@@ -40,6 +41,11 @@ The regular expression of the standard message generated when a ticket branch
 is merged to master. It is matched against the first line of the commit
 message only: merge commits may have a body (e.g., a pull request title or a
 ``Co-Authored-By`` trailer).
+"""
+
+DONE_STATUS = "Done"
+"""Name of the JIRA status for a completed ticket (`str`).
+Tickets with any other status are flagged in the changelog.
 """
 
 TAG_REGEX = re.compile(r"^w\.(\d{4})\.(\d{2}[a-zA-Z]*)$")
@@ -209,8 +215,31 @@ def generateChangeLog(
     return changeLog
 
 
-def getTicketSummary(ticket: str) -> str:
-    """Extracts summary of ticket from an external source (eg JIRA).
+class TicketInfo(NamedTuple):
+    """Information about a JIRA ticket.
+
+    Parameters
+    ----------
+    summary : `str`
+        Ticket summary.
+    status : `str`
+        Ticket status (e.g., "Done", "In Review").
+    """
+
+    summary: str
+    status: str
+
+    @property
+    def isDone(self) -> bool:
+        """Is the ticket done?"""
+        return self.status == DONE_STATUS
+
+
+def getTicketInfo(ticket: str) -> TicketInfo:
+    """Extract the summary and status of a ticket from JIRA.
+
+    Tickets that are done are cached; others are re-read every time, since
+    their status may change.
 
     Parameters
     ----------
@@ -219,24 +248,32 @@ def getTicketSummary(ticket: str) -> str:
 
     Returns
     -------
-    summary : `str`
-        ticket summary.
+    info : `TicketInfo`
+        Ticket summary and status.
     """
     db = dbm.open(JIRA_TICKET_CACHE, "c")
     try:
-        if ticket not in db:
-            url = f"{JIRA_API_URL}/issue/{ticket}?fields=summary"
-            logger.debug(f"JIRA URL = {url}")
-            data = requests.get(url).json()
-            if "fields" not in data:
-                logger.warning(f"Cannot find any information for ticket {ticket}")
-                raise ValueError(f"Description for ticket {ticket} not available")
-            db[ticket] = data["fields"]["summary"].encode("UTF-8")
-        # json gives us a unicode string, which we need to encode for storing
-        # in the database, then decode again when we load it.
-        return db[ticket].decode("UTF-8")
+        if ticket in db:
+            try:
+                info = TicketInfo(**json.loads(db[ticket].decode("UTF-8")))
+            except (ValueError, TypeError):
+                # Old-style cache entry (summary only): no status.
+                info = None
+            if info is not None and info.isDone:
+                return info
+        url = f"{JIRA_API_URL}/issue/{ticket}?fields=summary,status"
+        logger.debug(f"JIRA URL = {url}")
+        data = requests.get(url).json()
+        if "fields" not in data:
+            logger.warning(f"Cannot find any information for ticket {ticket}")
+            raise ValueError(f"Information for ticket {ticket} not available")
+        fields = data["fields"]
+        info = TicketInfo(summary=fields["summary"], status=fields["status"]["name"])
+        if info.isDone:
+            db[ticket] = json.dumps(info._asdict()).encode("UTF-8")
+        return info
     except HTTPError as e:
-        raise ValueError(f"Description for ticket {ticket} not available") from e
+        raise ValueError(f"Information for ticket {ticket} not available") from e
     finally:
         db.close()
 
@@ -265,15 +302,18 @@ def writeTagSummary(
         writer.write("<li><i>None</i></li>\n")
     else:
         for ticket in sorted(ticketRepos):
-            summary = getTicketSummary(ticket)
+            info = getTicketInfo(ticket)
             pkgs = ", ".join(sorted(ticketRepos[ticket]))
-            linkText = (
+            flag = ""
+            if not info.isDone:
+                flag = (
+                    ' <span style="color:red" title="Merged, but the ticket is not done">'
+                    f"&#x1F6A9; {hescape(info.status)}</span>"
+                )
+            writer.write(
                 f"<li><a href={JIRA_URL}/browse/"
                 f"{ticket}>{ticket}</a>: "
-                f"{hescape(summary)} [{hescape(pkgs)}]</li>\n"
-            )
-            writer.write(
-                linkText.format(ticket=ticket.upper(), summary=summary, pkgs=pkgs)
+                f"{hescape(info.summary)} [{hescape(pkgs)}]{flag}</li>\n"
             )
     writer.write("</ul>\n")
 
