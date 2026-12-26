@@ -17,7 +17,7 @@ from pfs.pipe2d.jenkins.github import getGithubAuth
 
 logger = lsst.log.Log.getLogger("pfs.pipe2d.git_changelog")
 
-JIRA_TICKET_CACHE = os.path.join(os.environ["HOME"], ".pfs", "ticket.cache")
+JIRA_TICKET_CACHE = os.path.expanduser("~/.pfs/ticket.cache")
 """Location of JIRA ticket cache
 """
 

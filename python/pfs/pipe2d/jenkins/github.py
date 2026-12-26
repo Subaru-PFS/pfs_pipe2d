@@ -8,7 +8,7 @@ from .users import UserDatabase, getUser
 __all__ = ("getGithubAuth", "getSha")
 
 GITHUB_URL = "https://api.github.com/repos"
-GITHUB_AUTH = os.path.join(os.environ["HOME"], ".pfs", "github_api_token")
+GITHUB_AUTH = os.path.expanduser("~/.pfs/github_api_token")
 
 
 def getGithubAuth():
